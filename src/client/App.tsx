@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { factoryAccent, factoryBadge, resolveTileStatus } from "../shared/factoryPalette";
 import type { FactoryTile, PocketRadarState } from "../shared/types";
 
 type TabId = "board" | "radar" | "done";
@@ -7,12 +8,6 @@ interface AuthStatus {
   authenticated: boolean;
   mode: string;
   userLabel: string;
-}
-
-function levelColor(level: string): string {
-  if (level === "critical") return "var(--danger)";
-  if (level === "ready") return "var(--warn)";
-  return "var(--primary)";
 }
 
 export function App() {
@@ -254,6 +249,46 @@ export function App() {
 
   const pendingDecisionCount = Object.values(decisions).filter((d) => !d.synced).length;
 
+  const renderFactoryTile = (f: FactoryTile) => {
+    const rem = remainingBlockers(f);
+    const accent = factoryAccent(f);
+    const badge = factoryBadge(f);
+    const signal = resolveTileStatus(f, rem);
+    const isSelected = selectedFactory?.slug === f.slug;
+
+    return (
+      <button
+        key={f.slug}
+        type="button"
+        data-factory-slug={f.slug}
+        className={`factory-tile ${isSelected ? "active" : ""}`}
+        style={{ "--tile-accent": accent } as React.CSSProperties}
+        onClick={() => {
+          setSelectedSlug(f.slug);
+          setExpandedNewsId(null);
+        }}
+      >
+        <span className="tile-bar" />
+        <div className="tile-head">
+          <span className="tile-identity">
+            <span className="tile-emblem" aria-hidden="true">
+              {badge}
+            </span>
+            <span className="tile-name">{f.slug}</span>
+          </span>
+          <span
+            className={`tile-status-sign tone-${signal.tone}`}
+            title={`Status: ${signal.label}`}
+          >
+            <span aria-hidden="true">{signal.orb}</span>
+            {rem > 0 && <span className="tile-status-count">{rem}</span>}
+          </span>
+        </div>
+        <div className="tile-sub">{f.domain}</div>
+      </button>
+    );
+  };
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -282,84 +317,57 @@ export function App() {
               <div className="card">
                 <div style={{ fontWeight: 700 }}>Waiting for First Home Vault Sync</div>
                 <div className="muted">
-                  Run <code>pocket_sync.py --push</code> from your Mac to load all 8 factories,
-                  news feeds, and redacted bulletin items here.
+                  Run <code>pocket_sync.py --push</code> from your Mac to load all registered
+                  factories, news feeds, and redacted bulletin items here.
                 </div>
               </div>
             ) : (
               <>
                 <section>
-                  <h2 className="section-label">Home Campus</h2>
+                  <div className="campus-head">
+                    <h2 className="section-label" style={{ margin: 0 }}>
+                      Home Campus
+                    </h2>
+                    <span className="campus-legend">🔴 Action · 🟡 Open · 🟢 Clear</span>
+                  </div>
                   <div className="tile-grid">
-                    {homeFactories.map((f) => {
-                      const rem = remainingBlockers(f);
-                      const color = rem === 0 ? "var(--primary)" : levelColor(f.level);
-                      return (
-                        <button
-                          key={f.slug}
-                          type="button"
-                          className={`factory-tile ${selectedFactory?.slug === f.slug ? "active" : ""}`}
-                          onClick={() => {
-                            setSelectedSlug(f.slug);
-                            setExpandedNewsId(null);
-                          }}
-                        >
-                          <span className="tile-bar" style={{ background: color }} />
-                          {rem > 0 ? (
-                            <span className="tile-badge" style={{ background: color }}>
-                              {rem}
-                            </span>
-                          ) : (
-                            <span className="tile-clear-dot" />
-                          )}
-                          <div className="tile-name">{f.slug}</div>
-                          <div className="tile-sub">{f.domain}</div>
-                        </button>
-                      );
-                    })}
+                    {homeFactories.map(renderFactoryTile)}
                   </div>
                 </section>
 
                 <section>
                   <h2 className="section-label">Enterprise Campus</h2>
                   <div className="tile-grid tile-grid-ent">
-                    {entFactories.map((f) => {
-                      const rem = remainingBlockers(f);
-                      const color = rem === 0 ? "var(--primary)" : levelColor(f.level);
-                      return (
-                        <button
-                          key={f.slug}
-                          type="button"
-                          className={`factory-tile ${selectedFactory?.slug === f.slug ? "active" : ""}`}
-                          onClick={() => {
-                            setSelectedSlug(f.slug);
-                            setExpandedNewsId(null);
-                          }}
-                        >
-                          <span className="tile-bar" style={{ background: color }} />
-                          {rem > 0 ? (
-                            <span className="tile-badge" style={{ background: color }}>
-                              {rem}
-                            </span>
-                          ) : (
-                            <span className="tile-clear-dot" />
-                          )}
-                          <div className="tile-name">{f.slug}</div>
-                          <div className="tile-sub">{f.domain}</div>
-                        </button>
-                      );
-                    })}
+                    {entFactories.map(renderFactoryTile)}
                   </div>
                 </section>
 
-                {selectedFactory && (
-                  <section className="card">
-                    <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}>
-                      <div>
-                        <div style={{ fontWeight: 800, fontSize: 17 }}>{selectedFactory.slug}</div>
+                {selectedFactory && (() => {
+                  const selAccent = factoryAccent(selectedFactory);
+                  const selBadge = factoryBadge(selectedFactory);
+                  const selRem = remainingBlockers(selectedFactory);
+                  const selSignal = resolveTileStatus(selectedFactory, selRem);
+                  return (
+                  <section
+                    className="card detail-card"
+                    style={{ "--tile-accent": selAccent } as React.CSSProperties}
+                  >
+                    <span className="detail-bar" />
+                    <div className="detail-head">
+                      <div style={{ minWidth: 0 }}>
+                        <div className="detail-title">
+                          <span aria-hidden="true">{selBadge}</span>
+                          <span>{selectedFactory.slug}</span>
+                        </div>
                         <div className="muted">{selectedFactory.status}</div>
                       </div>
-                      <span className="muted">{selectedFactory.campus}</span>
+                      <div className="detail-pills">
+                        <span className={`status-pill tone-${selSignal.tone}`}>
+                          <span aria-hidden="true">{selSignal.orb}</span>
+                          <span>{selSignal.label}</span>
+                        </span>
+                        <span className="campus-pill">{selectedFactory.campus}</span>
+                      </div>
                     </div>
 
                     {selectedFactory.blockers.length > 0 && (
@@ -427,7 +435,8 @@ export function App() {
                       )}
                     </div>
                   </section>
-                )}
+                  );
+                })()}
 
                 {state.snapshot.bulletin.length > 0 && (
                   <section className="card">

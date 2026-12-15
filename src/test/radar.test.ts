@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { defaultEmptySnapshot } from "../shared/defaults";
+import { factoryAccent, factoryBadge, resolveTileStatus } from "../shared/factoryPalette";
 import { createSessionCookie, resolveAuth, verifySessionToken } from "../worker/auth";
 
 describe("Pocket Radar Auth (Fail-Closed Production Boundary)", () => {
@@ -55,5 +56,30 @@ describe("Pocket Radar Auth (Fail-Closed Production Boundary)", () => {
     expect(snap.factories).toEqual([]);
     expect(snap.bulletin).toEqual([]);
     expect(snap.completed).toEqual([]);
+  });
+
+  it("resolves Monopoly factory badges, hex accents, and live traffic-light status orbs", () => {
+    expect(factoryBadge({ badge: "💜" })).toBe("💜");
+    expect(factoryBadge({})).toBe("⬜");
+    expect(factoryAccent({ badge: "💜", accent: "#c084fc" })).toBe("#c084fc");
+    expect(factoryAccent({ badge: "🟪" })).toBe("#a855f7");
+    expect(factoryAccent({ badge: "🟪", accent: "not-a-hex" })).toBe("#a855f7");
+    expect(factoryAccent({})).toBe("#34d399");
+
+    expect(resolveTileStatus({ level: "critical" }, 2)).toMatchObject({
+      orb: "🔴",
+      label: "2 Action",
+      tone: "critical",
+    });
+    expect(resolveTileStatus({ level: "ready" }, 1)).toMatchObject({
+      orb: "🟡",
+      label: "1 Open",
+      tone: "ready",
+    });
+    expect(resolveTileStatus({ level: "critical" }, 0)).toMatchObject({
+      orb: "🟢",
+      label: "Clear",
+      tone: "clear",
+    });
   });
 });

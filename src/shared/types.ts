@@ -22,6 +22,9 @@ export interface NewsStory {
 export interface FactoryTile {
   slug: string;
   campus: CampusType;
+  badge?: string;
+  accent?: string;
+  status_orb?: "🔴" | "🟡" | "🟢" | string;
   domain: string;
   status: string;
   dirty_files: number;
