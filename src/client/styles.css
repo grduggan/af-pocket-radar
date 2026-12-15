@@ -116,22 +116,25 @@ input, textarea, button {
 }
 
 .factory-tile {
-  --tile-accent: var(--primary);
+  --tile-surface: var(--surface);
+  --tile-border: var(--border);
+  --tile-bar: var(--border);
+  --tile-highlight: var(--primary);
   position: relative;
   overflow: hidden;
   text-align: left;
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--tile-accent) 16%, var(--surface)) 0%,
-    var(--surface) 62%
-  );
-  border: 1px solid color-mix(in srgb, var(--tile-accent) 34%, var(--border));
+  background: linear-gradient(180deg, var(--tile-surface) 0%, var(--surface) 100%);
+  border: 1px solid var(--tile-border);
   border-radius: 14px;
-  padding: 15px 11px 12px;
+  padding: 14px 11px 12px;
   color: var(--text);
   cursor: pointer;
   min-height: 78px;
-  transition: transform 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+  transition: transform 120ms ease, border-color 140ms ease, box-shadow 140ms ease, background 140ms ease;
+}
+
+.factory-tile:hover {
+  border-color: color-mix(in srgb, var(--tile-highlight) 68%, var(--tile-border));
 }
 
 .factory-tile:active {
@@ -139,10 +142,15 @@ input, textarea, button {
 }
 
 .factory-tile.active {
-  border-color: var(--tile-accent);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--tile-highlight) 20%, var(--tile-surface)) 0%,
+    var(--tile-surface) 100%
+  );
+  border-color: var(--tile-highlight);
   box-shadow:
-    0 0 0 1px var(--tile-accent),
-    0 10px 24px -14px var(--tile-accent);
+    0 0 0 1px var(--tile-highlight),
+    0 10px 26px -14px var(--tile-highlight);
 }
 
 .tile-bar {
@@ -150,8 +158,14 @@ input, textarea, button {
   top: 0;
   left: 0;
   right: 0;
-  height: 6px;
-  background: var(--tile-accent);
+  height: 4px;
+  background: var(--tile-bar);
+  transition: background 140ms ease, height 140ms ease;
+}
+
+.factory-tile.active .tile-bar {
+  height: 5px;
+  background: var(--tile-highlight);
 }
 
 .tile-head {
@@ -226,10 +240,17 @@ input, textarea, button {
 }
 
 .detail-card {
-  --tile-accent: var(--primary);
+  --tile-surface: var(--surface);
+  --tile-border: var(--border);
+  --tile-highlight: var(--primary);
   position: relative;
   overflow: hidden;
-  border-color: color-mix(in srgb, var(--tile-accent) 45%, var(--border));
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--tile-highlight) 8%, var(--tile-surface)) 0%,
+    var(--surface) 38%
+  );
+  border-color: color-mix(in srgb, var(--tile-highlight) 58%, var(--tile-border));
 }
 
 .detail-bar {
@@ -238,7 +259,7 @@ input, textarea, button {
   left: 0;
   right: 0;
   height: 4px;
-  background: var(--tile-accent);
+  background: var(--tile-highlight);
 }
 
 .detail-head {

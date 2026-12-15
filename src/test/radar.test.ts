@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { defaultEmptySnapshot } from "../shared/defaults";
-import { factoryAccent, factoryBadge, resolveTileStatus } from "../shared/factoryPalette";
+import { campusTheme, factoryBadge, resolveTileStatus } from "../shared/factoryPalette";
 import { createSessionCookie, resolveAuth, verifySessionToken } from "../worker/auth";
 
 describe("Pocket Radar Auth (Fail-Closed Production Boundary)", () => {
@@ -58,13 +58,15 @@ describe("Pocket Radar Auth (Fail-Closed Production Boundary)", () => {
     expect(snap.completed).toEqual([]);
   });
 
-  it("resolves Monopoly factory badges, hex accents, and live traffic-light status orbs", () => {
-    expect(factoryBadge({ badge: "💜" })).toBe("💜");
-    expect(factoryBadge({})).toBe("⬜");
-    expect(factoryAccent({ badge: "💜", accent: "#c084fc" })).toBe("#c084fc");
-    expect(factoryAccent({ badge: "🟪" })).toBe("#a855f7");
-    expect(factoryAccent({ badge: "🟪", accent: "not-a-hex" })).toBe("#a855f7");
-    expect(factoryAccent({})).toBe("#34d399");
+  it("resolves semantic factory emojis, calm campus themes, and live traffic-light status orbs", () => {
+    expect(factoryBadge({ badge: "🛻" })).toBe("🛻");
+    expect(factoryBadge({})).toBe("⚙️");
+
+    expect(campusTheme("home")).toMatchObject({ highlight: "#38bdf8" });
+    expect(campusTheme("enterprise")).toMatchObject({
+      barIdle: "#6d28d9",
+      highlight: "#a855f7",
+    });
 
     expect(resolveTileStatus({ level: "critical" }, 2)).toMatchObject({
       orb: "🔴",

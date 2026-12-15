@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { factoryAccent, factoryBadge, resolveTileStatus } from "../shared/factoryPalette";
+import { campusTheme, factoryBadge, resolveTileStatus } from "../shared/factoryPalette";
 import type { FactoryTile, PocketRadarState } from "../shared/types";
 
 type TabId = "board" | "radar" | "done";
@@ -251,7 +251,7 @@ export function App() {
 
   const renderFactoryTile = (f: FactoryTile) => {
     const rem = remainingBlockers(f);
-    const accent = factoryAccent(f);
+    const theme = campusTheme(f.campus);
     const badge = factoryBadge(f);
     const signal = resolveTileStatus(f, rem);
     const isSelected = selectedFactory?.slug === f.slug;
@@ -261,8 +261,16 @@ export function App() {
         key={f.slug}
         type="button"
         data-factory-slug={f.slug}
-        className={`factory-tile ${isSelected ? "active" : ""}`}
-        style={{ "--tile-accent": accent } as React.CSSProperties}
+        data-campus={f.campus}
+        className={`factory-tile campus-${f.campus} ${isSelected ? "active" : ""}`}
+        style={
+          {
+            "--tile-surface": theme.surface,
+            "--tile-border": theme.border,
+            "--tile-bar": theme.barIdle,
+            "--tile-highlight": theme.highlight,
+          } as React.CSSProperties
+        }
         onClick={() => {
           setSelectedSlug(f.slug);
           setExpandedNewsId(null);
@@ -343,14 +351,20 @@ export function App() {
                 </section>
 
                 {selectedFactory && (() => {
-                  const selAccent = factoryAccent(selectedFactory);
+                  const selTheme = campusTheme(selectedFactory.campus);
                   const selBadge = factoryBadge(selectedFactory);
                   const selRem = remainingBlockers(selectedFactory);
                   const selSignal = resolveTileStatus(selectedFactory, selRem);
                   return (
                   <section
                     className="card detail-card"
-                    style={{ "--tile-accent": selAccent } as React.CSSProperties}
+                    style={
+                      {
+                        "--tile-surface": selTheme.surface,
+                        "--tile-border": selTheme.border,
+                        "--tile-highlight": selTheme.highlight,
+                      } as React.CSSProperties
+                    }
                   >
                     <span className="detail-bar" />
                     <div className="detail-head">
