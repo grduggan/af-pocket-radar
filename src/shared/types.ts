@@ -61,6 +61,21 @@ export interface CompletedEntry {
   notes: string;
 }
 
+export type OutboxChannel = "gmail_draft" | "linkedin" | "hn";
+
+export interface OutboxQueueItem {
+  id: string;
+  factory: string;
+  target: string;
+  channel: OutboxChannel | string;
+  apply_url?: string;
+  clipboard_text?: string;
+  attachment?: string;
+  body_hash?: string;
+  status: string;
+  choices?: string[];
+}
+
 export interface PocketSnapshot {
   schema_version: string;
   generated_at: string;

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { campusTheme, factoryBadge, resolveTileStatus } from "../shared/factoryPalette";
-import type { FactoryTile, PocketRadarState } from "../shared/types";
+import { countPendingQueueItems, resolveQueueChoices } from "../shared/outbox";
+import type { FactoryTile, OutboxQueueItem, PocketRadarState } from "../shared/types";
 
 type TabId = "board" | "radar" | "done";
 
@@ -17,6 +18,7 @@ export function App() {
   const [authError, setAuthError] = useState("");
 
   const [state, setState] = useState<PocketRadarState | null>(null);
+  const [queues, setQueues] = useState<Record<string, OutboxQueueItem[]>>({});
   const [tab, setTab] = useState<TabId>("board");
   const [selectedSlug, setSelectedSlug] = useState<string>("");
   const [expandedNewsId, setExpandedNewsId] = useState<string | null>(null);
@@ -27,6 +29,22 @@ export function App() {
   const [remDue, setRemDue] = useState("In 30 min");
   const [doneText, setDoneText] = useState("");
   const [statusBanner, setStatusBanner] = useState("");
+
+  const loadQueues = useCallback(async (slugs: string[]) => {
+    if (slugs.length === 0) return;
+    try {
+      const res = await fetch(`/api/queue?slugs=${encodeURIComponent(slugs.join(","))}`, {
+        credentials: "same-origin",
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { queues?: Record<string, OutboxQueueItem[]> };
+      if (data.queues) {
+        setQueues(data.queues);
+      }
+    } catch {
+      // Graceful fallback when local queue endpoint is unavailable
+    }
+  }, []);
 
   const loadState = useCallback(async () => {
     const res = await fetch("/api/state", { credentials: "same-origin" });
@@ -40,7 +58,8 @@ export function App() {
     if (!selectedSlug && data.snapshot.factories.length > 0) {
       setSelectedSlug(data.snapshot.factories[0].slug);
     }
-  }, [selectedSlug]);
+    void loadQueues(data.snapshot.factories.map((f) => f.slug));
+  }, [loadQueues, selectedSlug]);
 
   const checkAuth = useCallback(async () => {
     const res = await fetch("/api/auth/status", { credentials: "same-origin" });
@@ -99,6 +118,44 @@ export function App() {
         setStatusBanner(`Queued: "${choice}"`);
         window.setTimeout(() => setStatusBanner(""), 2200);
       }
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleQueueAction = async (
+    factorySlug: string,
+    item: OutboxQueueItem,
+    choice: string
+  ) => {
+    setBusyId(item.id);
+    try {
+      const res = await fetch("/api/queue/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({
+          slug: item.factory || factorySlug,
+          id: item.id,
+          choice,
+          body_hash: item.body_hash,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        items?: OutboxQueueItem[];
+      };
+      if (res.ok && data.ok) {
+        if (Array.isArray(data.items)) {
+          const targetSlug = item.factory || factorySlug;
+          setQueues((prev) => ({ ...prev, [targetSlug]: data.items! }));
+        }
+        setStatusBanner(choice === "Copy + Open" ? "Copied & opened" : `${choice}: ${item.target}`);
+      } else {
+        setStatusBanner(data.error || `Failed: ${choice}`);
+      }
+      window.setTimeout(() => setStatusBanner(""), 2600);
     } finally {
       setBusyId(null);
     }
@@ -251,6 +308,7 @@ export function App() {
 
   const renderFactoryTile = (f: FactoryTile) => {
     const rem = remainingBlockers(f);
+    const pendingQueueCount = countPendingQueueItems(queues[f.slug] ?? []);
     const theme = campusTheme(f.campus);
     const badge = factoryBadge(f);
     const signal = resolveTileStatus(f, rem);
@@ -284,12 +342,23 @@ export function App() {
             </span>
             <span className="tile-name">{f.slug}</span>
           </span>
-          <span
-            className={`tile-status-sign tone-${signal.tone}`}
-            title={`Status: ${signal.label}`}
-          >
-            <span aria-hidden="true">{signal.orb}</span>
-            {rem > 0 && <span className="tile-status-count">{rem}</span>}
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+            {pendingQueueCount > 0 && (
+              <span
+                className="tile-queue-badge"
+                data-testid={`queue-badge-${f.slug}`}
+                title={`${pendingQueueCount} pending queue item(s)`}
+              >
+                {pendingQueueCount}
+              </span>
+            )}
+            <span
+              className={`tile-status-sign tone-${signal.tone}`}
+              title={`Status: ${signal.label}`}
+            >
+              <span aria-hidden="true">{signal.orb}</span>
+              {rem > 0 && <span className="tile-status-count">{rem}</span>}
+            </span>
           </span>
         </div>
         <div className="tile-sub">{f.domain}</div>
@@ -355,6 +424,9 @@ export function App() {
                   const selBadge = factoryBadge(selectedFactory);
                   const selRem = remainingBlockers(selectedFactory);
                   const selSignal = resolveTileStatus(selectedFactory, selRem);
+                  const pendingQueue = (queues[selectedFactory.slug] ?? []).filter(
+                    (it) => it.status === "pending"
+                  );
                   return (
                   <section
                     className="card detail-card"
@@ -383,6 +455,49 @@ export function App() {
                         <span className="campus-pill">{selectedFactory.campus}</span>
                       </div>
                     </div>
+
+                    {pendingQueue.length > 0 && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                        <div className="section-label" style={{ margin: 0 }}>
+                          Approval &amp; Action Pill Queue ({pendingQueue.length} pending)
+                        </div>
+                        {pendingQueue.map((item) => {
+                          const choices = resolveQueueChoices(item);
+                          return (
+                            <div key={item.id} className="item-box queue-card">
+                              <div className="queue-card-head">
+                                <strong style={{ fontSize: 14 }}>{item.target}</strong>
+                                <span className="queue-channel-pill">{item.channel}</span>
+                              </div>
+                              {(item.attachment || item.apply_url) && (
+                                <div className="muted queue-meta">
+                                  {item.attachment ? `📎 ${item.attachment}` : item.apply_url}
+                                </div>
+                              )}
+                              <div className="pill-row">
+                                {choices.map((choice) => (
+                                  <button
+                                    key={choice}
+                                    type="button"
+                                    disabled={busyId === item.id}
+                                    className={`pill-btn ${
+                                      choice === "Send Draft" || choice === "Copy + Open"
+                                        ? "pill-primary"
+                                        : ""
+                                    }`}
+                                    onClick={() =>
+                                      void handleQueueAction(selectedFactory.slug, item, choice)
+                                    }
+                                  >
+                                    {choice}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
 
                     {selectedFactory.blockers.length > 0 && (
                       <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
