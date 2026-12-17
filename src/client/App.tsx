@@ -1700,8 +1700,7 @@ export function App() {
                                   </span>
                                 </div>
                               ) : (
-                                dealReplies.map((card, index) => {
-                                  const rankNum = index + 1;
+                                dealReplies.map((card) => {
                                   const tone = resolveDealBadgeTone(card.status);
                                   const baseReply = card.guided_reply || card.paste_pitch || "";
                                   const replyText = editedReplies[card.id] ?? baseReply;
@@ -1746,10 +1745,19 @@ export function App() {
                                       >
                                         <div className="field-shop-head-left">
                                           <span
-                                            className="field-priority-pill co-rank-badge"
-                                            data-testid={`deal-rank-${card.id}`}
+                                            className={`co-channel-badge ${
+                                              workflowType === "EMAIL_REPLY"
+                                                ? "co-channel-email"
+                                                : "co-channel-portal"
+                                            }`}
+                                            aria-label={
+                                              workflowType === "EMAIL_REPLY"
+                                                ? "Direct Email Reply"
+                                                : "Portal Copy & Paste"
+                                            }
+                                            data-testid={`deal-channel-${card.id}`}
                                           >
-                                            #{rankNum}
+                                            {workflowType === "EMAIL_REPLY" ? "✉️" : "🖥️"}
                                           </span>
                                           <div className="field-shop-title-wrap">
                                             <span className="field-shop-name">{entityName}</span>

@@ -346,6 +346,30 @@ describe("Contract-Ops Funnel Helpers", () => {
     ]);
     expect(dealReplies[0].history).toHaveLength(3);
     expect(resolveCardWorkflowType(dealReplies[2])).toBe("EMAIL_REPLY");
+    expect(
+      resolveCardWorkflowType({
+        ...dealReplies[1],
+        workflow_type: undefined,
+        channel: undefined,
+        imap_ref: "imap:INBOX:133142",
+      })
+    ).toBe("EMAIL_REPLY");
+    expect(
+      resolveCardWorkflowType({
+        ...dealReplies[3],
+        workflow_type: undefined,
+        channel: undefined,
+        imap_ref: "gmail:1a27b4b41f76407f",
+      })
+    ).toBe("EMAIL_REPLY");
+    expect(
+      resolveCardWorkflowType({
+        ...dealReplies[5],
+        workflow_type: undefined,
+        channel: "portal",
+        imap_ref: undefined,
+      })
+    ).toBe("PORTAL_PLATFORM");
 
     // Archive #1 -> #2 (A.Team) dynamically becomes #1
     const remaining = sortDealsByUrgency(dealReplies.filter((c) => c.id !== "halfrad"));

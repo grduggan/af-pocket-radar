@@ -1838,10 +1838,28 @@ input, textarea, select, button {
   cursor: wait;
 }
 
-.co-rank-badge {
-  font-size: 12px;
-  font-weight: 900;
-  letter-spacing: 0.02em;
+.co-channel-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.co-channel-email {
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(34, 211, 238, 0.55);
+  color: #a5f3fc;
+}
+
+.co-channel-portal {
+  background: rgba(168, 85, 247, 0.18);
+  border: 1px solid rgba(251, 191, 36, 0.55);
+  color: #fde68a;
 }
 
 .co-status-pill-hot {
