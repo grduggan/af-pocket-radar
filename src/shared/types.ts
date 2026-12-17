@@ -25,14 +25,18 @@ export interface NewsStory {
 
 export interface CardHistoryEntry {
   timestamp: string;
-  direction: "Inbound" | "Outbound" | string;
-  channel: string;
+  direction: "INBOUND" | "OUTBOUND" | "Inbound" | "Outbound" | string;
+  channel: "Email" | "Portal" | "Playwright" | string;
+  counterparty?: string;
+  subject?: string;
+  detail?: string;
   summary: string;
 }
 
 export interface PasteCard {
   id: string;
   card_type?: "DEAL_REPLY" | "PORTAL_ASSIST" | string;
+  workflow_type?: "EMAIL_REPLY" | "PORTAL_PLATFORM" | "PORTAL_ASSIST" | string;
   title: string;
   company: string;
   role: string;

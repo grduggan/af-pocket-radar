@@ -14,22 +14,34 @@ import {
 import { campusTheme } from "../shared/factoryPalette";
 import {
   computeContractOpsStatusStrip,
+  formatHistoryChannelLabel,
   getFunnelStageCount,
   getQuarantinedCount,
+  normalizeHistoryDirection,
   partitionContractOpsCards,
+  resolveCardWorkflowType,
   resolveDealBadgeTone,
 } from "../shared/contractOpsFunnel";
 import { resolveQueueChoices } from "../shared/outbox";
 import {
+  appendSpeechTranscript,
   buildAppleMapsUrl,
   countOpenFieldOpsTargets,
   extractTelHref,
   FIELD_OPS_STATUS_OPTIONS,
   fieldOpsStatusLabel,
+  formatFieldNoteTimestamp,
   mergeFieldNotesIntoTargets,
   normalizeFieldOpsStatus,
+  validateFieldNoteSubmission,
   type CanonicalFieldOpsStatus,
 } from "../shared/studioFieldOps";
+import {
+  startFreshSpeechRecognition,
+  stopActiveSpeechRecognition,
+  type SpeechRecognitionConstructor,
+  type SpeechRecognitionLike,
+} from "./speechDictation";
 import {
   findActiveTrigger,
   triggerCommandLabel,
@@ -156,6 +168,7 @@ export function App() {
   const [coDrawerOpen, setCoDrawerOpen] = useState(false);
   const [expandedReplyIds, setExpandedReplyIds] = useState<Record<string, boolean>>({});
   const [expandedHistoryIds, setExpandedHistoryIds] = useState<Record<string, boolean>>({});
+  const [expandedHistoryEntryKeys, setExpandedHistoryEntryKeys] = useState<Record<string, boolean>>({});
   const [editedReplies, setEditedReplies] = useState<Record<string, string>>({});
   const [confirmSendId, setConfirmSendId] = useState<string | null>(null);
   const [sendingCardIds, setSendingCardIds] = useState<Record<string, boolean>>({});
@@ -181,7 +194,7 @@ export function App() {
   const [fieldNoteDrafts, setFieldNoteDrafts] = useState<Record<string, string>>({});
   const [fieldStatusDrafts, setFieldStatusDrafts] = useState<Record<string, CanonicalFieldOpsStatus>>({});
   const [listeningShopSlug, setListeningShopSlug] = useState<string | null>(null);
-  const speechRef = useRef<{ stop?: () => void; abort?: () => void } | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const speechSupported = useMemo(() => {
     if (typeof window === "undefined") return false;
     const w = window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown };
@@ -425,15 +438,23 @@ export function App() {
 
   const handleDismissCard = async (
     card: PasteCard,
-    choice: "Done" | "Snooze 3d" | "Mark Sent / Done"
+    choice: "Mark Replied" | "Follow Up 3d" | "Pass" | "Done" | "Snooze 3d" | "Mark Sent / Done"
   ) => {
     setTombstonedIds((prev) => {
       const next = { ...prev, [card.id]: choice };
       saveTombstones(next);
       return next;
     });
-    setStatusBanner(choice === "Snooze 3d" ? "Snoozed 3d" : "Marked Done");
-    window.setTimeout(() => setStatusBanner(""), 2400);
+    const banner =
+      choice === "Follow Up 3d" || choice === "Snooze 3d"
+        ? "Hidden for 3 days — will resurface if no reply"
+        : choice === "Pass"
+          ? "Lead closed (Pass)"
+          : choice === "Mark Replied"
+            ? "Marked Replied — archived"
+            : "Marked Done";
+    setStatusBanner(banner);
+    window.setTimeout(() => setStatusBanner(""), 2800);
     await handleQueueAction(
       "contract-ops",
       {
@@ -590,9 +611,16 @@ export function App() {
   const handleSaveFieldNote = async (target: StudioFieldOpsTarget) => {
     const lockKey = `field-note:${target.slug}`;
     if (busyId === lockKey) return;
-    setBusyId(lockKey);
     const nextStatus = fieldStatusDrafts[target.slug] ?? normalizeFieldOpsStatus(target.status);
-    const noteText = (fieldNoteDrafts[target.slug] ?? "").trim();
+    const validation = validateFieldNoteSubmission({
+      note: fieldNoteDrafts[target.slug],
+      currentStatus: target.status,
+      nextStatus,
+    });
+    if (!validation.ok) return;
+
+    setBusyId(lockKey);
+    const noteText = validation.trimmedNote;
     const newNote: StudioFieldNote = {
       id: typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `fn-${Date.now()}`,
       target_slug: target.slug,
@@ -602,7 +630,8 @@ export function App() {
       synced: false,
     };
 
-    // Optimistic UI update
+    // Optimistic UI update & immediate input reset
+    setFieldNoteDrafts((prev) => ({ ...prev, [target.slug]: "" }));
     setState((prev) => {
       if (!prev) return prev;
       const existingTargets = prev.snapshot.studio_field_ops ?? [];
@@ -614,9 +643,6 @@ export function App() {
         },
       };
     });
-    if (noteText) {
-      setFieldNoteDrafts((prev) => ({ ...prev, [target.slug]: "" }));
-    }
 
     try {
       const res = await fetch("/api/studio/field-ops/note", {
@@ -653,82 +679,32 @@ export function App() {
 
   const handleToggleDictation = (slug: string) => {
     if (listeningShopSlug === slug) {
-      try {
-        speechRef.current?.stop?.();
-      } catch {
-        // ignore stop errors
-      }
+      stopActiveSpeechRecognition(recognitionRef);
       setListeningShopSlug(null);
       return;
     }
-    if (speechRef.current) {
-      try {
-        speechRef.current.abort?.();
-      } catch {
-        // ignore abort errors
-      }
-    }
     const w = window as unknown as {
-      SpeechRecognition?: new () => {
-        continuous: boolean;
-        interimResults: boolean;
-        lang: string;
-        onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-        onerror: (() => void) | null;
-        onend: (() => void) | null;
-        start: () => void;
-        stop: () => void;
-        abort: () => void;
-      };
-      webkitSpeechRecognition?: new () => {
-        continuous: boolean;
-        interimResults: boolean;
-        lang: string;
-        onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-        onerror: (() => void) | null;
-        onend: (() => void) | null;
-        start: () => void;
-        stop: () => void;
-        abort: () => void;
-      };
+      SpeechRecognition?: SpeechRecognitionConstructor;
+      webkitSpeechRecognition?: SpeechRecognitionConstructor;
     };
     const RecognitionCtor = w.SpeechRecognition || w.webkitSpeechRecognition;
     if (!RecognitionCtor) return;
 
     const baseDraft = (fieldNoteDrafts[slug] ?? "").trimEnd();
-    const recognition = new RecognitionCtor();
-    recognition.continuous = false;
-    recognition.interimResults = true;
-    recognition.lang = "en-US";
-    recognition.onresult = (event) => {
-      let transcript = "";
-      for (let i = 0; i < event.results.length; i += 1) {
-        const res = event.results[i];
-        if (res && res[0]?.transcript) {
-          transcript += res[0].transcript;
-        }
-      }
-      const trimmed = transcript.trim();
-      if (trimmed) {
+    setListeningShopSlug(slug);
+    startFreshSpeechRecognition({
+      RecognitionCtor,
+      recognitionRef,
+      onTranscript: (transcript) => {
         setFieldNoteDrafts((prev) => ({
           ...prev,
-          [slug]: baseDraft ? `${baseDraft} ${trimmed}` : trimmed,
+          [slug]: appendSpeechTranscript(baseDraft, transcript),
         }));
-      }
-    };
-    recognition.onerror = () => {
-      setListeningShopSlug(null);
-    };
-    recognition.onend = () => {
-      setListeningShopSlug((curr) => (curr === slug ? null : curr));
-    };
-    speechRef.current = recognition;
-    setListeningShopSlug(slug);
-    try {
-      recognition.start();
-    } catch {
-      setListeningShopSlug(null);
-    }
+      },
+      onFinish: () => {
+        setListeningShopSlug((curr) => (curr === slug ? null : curr));
+      },
+    });
   };
 
   const handleQueuePrompt = async (e: React.FormEvent) => {
@@ -1223,77 +1199,99 @@ export function App() {
                       } as React.CSSProperties
                     }
                   >
-                    <span className="detail-bar" />
-                    <div className="detail-nav-row">
-                      {selectedFactory.slug === "studio" && studioSubApp === "field-ops" ? (
-                        <button
-                          type="button"
-                          className="ghost-btn"
-                          onClick={() => setStudioSubApp("grid")}
-                        >
-                          ← Studio
-                        </button>
-                      ) : (
-                        <span className="muted" style={{ fontSize: 12 }}>
-                          {selectedFactory.slug === "contract-ops" ? "Live Pipeline" : selectedFactory.domain}
-                        </span>
-                      )}
-                      <div className="detail-nav-actions">
-                        {selectedFactory.slug !== "contract-ops" && (
-                          <span className="muted">{selectedFactory.domain}</span>
-                        )}
-                        {selectedFactory.slug !== "contract-ops" && (() => {
-                          const factoryTrigger = findActiveTrigger(
-                            triggers,
-                            "run_factory_round",
-                            selectedFactory.slug
-                          );
-                          const isTriggerBusy =
-                            busyId === `trigger:run_factory_round:${selectedFactory.slug}`;
-                          return (
+                    {selectedFactory.slug === "studio" ? (
+                      <div className="studio-compact-topbar" data-testid="studio-topbar">
+                        {studioSubApp === "field-ops" ? (
+                          <>
                             <button
                               type="button"
-                              data-testid="trigger-run_factory_round"
-                              disabled={isTriggerBusy || Boolean(factoryTrigger)}
-                              className={`recon-btn recon-btn-compact ${
-                                factoryTrigger ? `is-${factoryTrigger.status}` : ""
-                              }`}
-                              onClick={() =>
-                                void handleTrigger("run_factory_round", selectedFactory.slug)
-                              }
+                              className="compact-back-btn"
+                              onClick={() => setStudioSubApp("grid")}
                             >
-                              {factoryTrigger && (
-                                <span className="recon-dot" aria-hidden="true" />
-                              )}
-                              <span>
-                                {factoryTrigger
-                                  ? factoryTrigger.status === "running"
-                                    ? "Running…"
-                                    : "Queued…"
-                                  : "Run Recon"}
-                              </span>
+                              ← Studio
                             </button>
-                          );
-                        })()}
+                            <h2 className="studio-topbar-title">Studio / Field Ops</h2>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className="compact-back-btn"
+                              onClick={() => setFocusedSlug(null)}
+                            >
+                              ← Home
+                            </button>
+                            <h2 className="studio-topbar-title">
+                              <span aria-hidden="true">{selBadge}</span>
+                              <span>{formatFactoryTitle(selectedFactory.slug)}</span>
+                            </h2>
+                          </>
+                        )}
                       </div>
-                    </div>
-                    {selectedFactory.slug !== "contract-ops" && (
-                      <div className="detail-head">
-                        <div style={{ minWidth: 0 }}>
-                          <div className="detail-title">
-                            <span aria-hidden="true">{selBadge}</span>
-                            <span>{formatFactoryTitle(selectedFactory.slug)}</span>
-                          </div>
-                          <div className="muted">{selectedFactory.status}</div>
-                        </div>
-                        <div className="detail-pills">
-                          <span className={`status-pill tone-${selHealth.tone}`}>
-                            <span aria-hidden="true">{selHealth.orb}</span>
-                            <span>{selHealth.label}</span>
+                    ) : (
+                      <>
+                        <div className="detail-nav-row">
+                          <span className="muted" style={{ fontSize: 12 }}>
+                            {selectedFactory.slug === "contract-ops" ? "Live Pipeline" : selectedFactory.domain}
                           </span>
-                          <span className="campus-pill">{selectedFactory.campus}</span>
+                          <div className="detail-nav-actions">
+                            {selectedFactory.slug !== "contract-ops" && (
+                              <span className="muted">{selectedFactory.domain}</span>
+                            )}
+                            {selectedFactory.slug !== "contract-ops" && (() => {
+                              const factoryTrigger = findActiveTrigger(
+                                triggers,
+                                "run_factory_round",
+                                selectedFactory.slug
+                              );
+                              const isTriggerBusy =
+                                busyId === `trigger:run_factory_round:${selectedFactory.slug}`;
+                              return (
+                                <button
+                                  type="button"
+                                  data-testid="trigger-run_factory_round"
+                                  disabled={isTriggerBusy || Boolean(factoryTrigger)}
+                                  className={`recon-btn recon-btn-compact ${
+                                    factoryTrigger ? `is-${factoryTrigger.status}` : ""
+                                  }`}
+                                  onClick={() =>
+                                    void handleTrigger("run_factory_round", selectedFactory.slug)
+                                  }
+                                >
+                                  {factoryTrigger && (
+                                    <span className="recon-dot" aria-hidden="true" />
+                                  )}
+                                  <span>
+                                    {factoryTrigger
+                                      ? factoryTrigger.status === "running"
+                                        ? "Running…"
+                                        : "Queued…"
+                                      : "Run Recon"}
+                                  </span>
+                                </button>
+                              );
+                            })()}
+                          </div>
                         </div>
-                      </div>
+                        {selectedFactory.slug !== "contract-ops" && (
+                          <div className="detail-head">
+                            <div style={{ minWidth: 0 }}>
+                              <div className="detail-title">
+                                <span aria-hidden="true">{selBadge}</span>
+                                <span>{formatFactoryTitle(selectedFactory.slug)}</span>
+                              </div>
+                              <div className="muted">{selectedFactory.status}</div>
+                            </div>
+                            <div className="detail-pills">
+                              <span className={`status-pill tone-${selHealth.tone}`}>
+                                <span aria-hidden="true">{selHealth.orb}</span>
+                                <span>{selHealth.label}</span>
+                              </span>
+                              <span className="campus-pill">{selectedFactory.campus}</span>
+                            </div>
+                          </div>
+                        )}
+                      </>
                     )}
 
                     {(selectedFactory.slug === "app-foundry" ||
@@ -1510,7 +1508,9 @@ export function App() {
                       </div>
                     )}
 
-                    {selectedFactory.dirty_files > 0 && selectedFactory.slug !== "contract-ops" && (
+                    {selectedFactory.dirty_files > 0 &&
+                      selectedFactory.slug !== "contract-ops" &&
+                      selectedFactory.slug !== "studio" && (
                       <div className="item-box git-dirty-box">
                         <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
                           <strong style={{ fontSize: 14 }}>Loose Git State</strong>
@@ -1697,9 +1697,7 @@ export function App() {
                                   const nextAction = cleanDisplayText(
                                     card.next_action || card.assist_reason || ""
                                   );
-                                  const cardChannel = String(
-                                    card.channel || (card.imap_ref ? "email" : "portal")
-                                  ).toLowerCase();
+                                  const workflowType = resolveCardWorkflowType(card);
                                   const portalHref = card.portal_url || card.url || "";
                                   const hasPortalUrl = /^https?:\/\//i.test(portalHref);
                                   const outboxEv = state?.deal_reply_events?.[card.id];
@@ -1757,7 +1755,7 @@ export function App() {
                                       )}
 
                                       <div className="co-actions-row">
-                                        {cardChannel === "email" ? (
+                                        {workflowType === "EMAIL_REPLY" ? (
                                           <>
                                             {isSent ? (
                                               <span
@@ -1863,24 +1861,36 @@ export function App() {
                                             </button>
                                           </>
                                         )}
+                                      </div>
 
+                                      <div className="co-lifecycle-row" data-testid={`lifecycle-row-${card.id}`}>
                                         <button
                                           type="button"
                                           disabled={busyId === card.id}
-                                          className="pill-btn"
-                                          data-testid={`snooze-card-${card.id}`}
-                                          onClick={() => void handleDismissCard(card, "Snooze 3d")}
+                                          className="pill-btn co-lifecycle-btn"
+                                          data-testid={`mark-replied-${card.id}`}
+                                          onClick={() => void handleDismissCard(card, "Mark Replied")}
                                         >
-                                          Snooze 3d
+                                          Mark Replied
                                         </button>
                                         <button
                                           type="button"
                                           disabled={busyId === card.id}
-                                          className="pill-btn"
-                                          data-testid={`done-card-${card.id}`}
-                                          onClick={() => void handleDismissCard(card, "Done")}
+                                          className="pill-btn co-lifecycle-btn"
+                                          title="Hidden for 3 days — will resurface if no reply"
+                                          data-testid={`followup-3d-${card.id}`}
+                                          onClick={() => void handleDismissCard(card, "Follow Up 3d")}
                                         >
-                                          Done
+                                          Follow Up 3d
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={busyId === card.id}
+                                          className="pill-btn co-lifecycle-btn co-pass-btn"
+                                          data-testid={`pass-card-${card.id}`}
+                                          onClick={() => void handleDismissCard(card, "Pass")}
+                                        >
+                                          Pass
                                         </button>
                                       </div>
 
@@ -1911,27 +1921,60 @@ export function App() {
                                                 No touchpoints logged yet.
                                               </div>
                                             ) : (
-                                              historyList.map((entry, idx) => (
-                                                <div key={idx} className="co-history-row">
-                                                  <div className="co-history-meta">
-                                                    <span
-                                                      className={`co-history-dir ${
-                                                        entry.direction.toLowerCase() === "inbound"
-                                                          ? "is-in"
-                                                          : "is-out"
-                                                      }`}
+                                              historyList.map((entry, idx) => {
+                                                const entryKey = `${card.id}:${idx}`;
+                                                const isEntryOpen = Boolean(expandedHistoryEntryKeys[entryKey]);
+                                                const normDir = normalizeHistoryDirection(entry.direction);
+                                                const chLabel = formatHistoryChannelLabel(entry.channel);
+                                                const counterparty = cleanDisplayText(entry.counterparty || entityName);
+                                                const subject = cleanDisplayText(entry.subject || entry.summary);
+                                                const detail = cleanDisplayText(entry.detail || entry.summary);
+                                                return (
+                                                  <div key={idx} className="co-history-item">
+                                                    <button
+                                                      type="button"
+                                                      className="co-history-row"
+                                                      aria-expanded={isEntryOpen}
+                                                      data-testid={`history-row-${card.id}-${idx}`}
+                                                      onClick={() =>
+                                                        setExpandedHistoryEntryKeys((prev) => ({
+                                                          ...prev,
+                                                          [entryKey]: !prev[entryKey],
+                                                        }))
+                                                      }
                                                     >
-                                                      {entry.direction}
-                                                    </span>
-                                                    <span className="muted" style={{ fontSize: 11 }}>
-                                                      {entry.channel} · {entry.timestamp}
-                                                    </span>
+                                                      <div className="co-history-meta">
+                                                        <span
+                                                          className={`co-history-dir ${
+                                                            normDir === "INBOUND" ? "is-in" : "is-out"
+                                                          }`}
+                                                        >
+                                                          {normDir}
+                                                        </span>
+                                                        <span className="co-history-ch">{chLabel}</span>
+                                                        <span className="co-history-cp">{counterparty}</span>
+                                                        <span className="co-history-ts">{entry.timestamp}</span>
+                                                        <span className="co-history-chev" aria-hidden="true">
+                                                          {isEntryOpen ? "▾" : "▸"}
+                                                        </span>
+                                                      </div>
+                                                    </button>
+                                                    {isEntryOpen && (
+                                                      <div
+                                                        className="co-history-drawer"
+                                                        data-testid={`history-detail-${card.id}-${idx}`}
+                                                      >
+                                                        {subject && (
+                                                          <div className="co-history-subject">{subject}</div>
+                                                        )}
+                                                        {detail && (
+                                                          <div className="co-history-detail">{detail}</div>
+                                                        )}
+                                                      </div>
+                                                    )}
                                                   </div>
-                                                  <div className="co-history-summary">
-                                                    {cleanDisplayText(entry.summary)}
-                                                  </div>
-                                                </div>
-                                              ))
+                                                );
+                                              })
                                             )}
                                           </div>
                                         )}
@@ -1985,17 +2028,26 @@ export function App() {
                                         type="button"
                                         disabled={busyId === card.id}
                                         className="pill-btn"
-                                        onClick={() => void handleDismissCard(card, "Snooze 3d")}
+                                        title="Hidden for 3 days — will resurface if no reply"
+                                        onClick={() => void handleDismissCard(card, "Follow Up 3d")}
                                       >
-                                        Snooze 3d
+                                        Follow Up 3d
                                       </button>
                                       <button
                                         type="button"
                                         disabled={busyId === card.id}
                                         className="pill-btn"
-                                        onClick={() => void handleDismissCard(card, "Mark Sent / Done")}
+                                        onClick={() => void handleDismissCard(card, "Mark Replied")}
                                       >
-                                        Mark Sent / Done
+                                        Mark Replied
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={busyId === card.id}
+                                        className="pill-btn co-pass-btn"
+                                        onClick={() => void handleDismissCard(card, "Pass")}
+                                      >
+                                        Pass
                                       </button>
                                     </div>
                                   </div>
@@ -2012,8 +2064,6 @@ export function App() {
                         (a, b) => Number(a.priority ?? 999) - Number(b.priority ?? 999)
                       );
                       const openFieldCount = countOpenFieldOpsTargets(studioTargets);
-                      const auditTrigger = findActiveTrigger(triggers, "audit_factory", "studio");
-                      const isAuditBusy = busyId === "trigger:audit_factory:studio";
                       const filteredTargets =
                         fieldOpsFilter === "all"
                           ? studioTargets
@@ -2024,15 +2074,8 @@ export function App() {
                       if (studioSubApp === "field-ops") {
                         return (
                           <div className="studio-field-ops" data-testid="studio-field-ops">
-                            <div className="studio-subapp-header">
-                              <div>
-                                <div className="section-label" style={{ margin: 0 }}>
-                                  Field Ops · North Idaho &amp; Spokane ({studioTargets.length} shops)
-                                </div>
-                                <div className="muted" style={{ fontSize: 12 }}>
-                                  {openFieldCount} open (To Visit / Follow Up)
-                                </div>
-                              </div>
+                            <div className="field-ops-summary-line" data-testid="field-ops-summary">
+                              North Idaho &amp; Spokane · {openFieldCount} open of {studioTargets.length}
                             </div>
                             <div className="field-ops-filter-bar" role="tablist" aria-label="Filter Field Ops">
                               <button
@@ -2042,7 +2085,7 @@ export function App() {
                                 className={`pill-btn field-filter-pill ${fieldOpsFilter === "all" ? "selected" : ""}`}
                                 onClick={() => setFieldOpsFilter("all")}
                               >
-                                All ({studioTargets.length})
+                                All {studioTargets.length}
                               </button>
                               {FIELD_OPS_STATUS_OPTIONS.map((opt) => {
                                 const count = studioTargets.filter(
@@ -2057,7 +2100,7 @@ export function App() {
                                     className={`pill-btn field-filter-pill ${fieldOpsFilter === opt.value ? "selected" : ""}`}
                                     onClick={() => setFieldOpsFilter(opt.value)}
                                   >
-                                    {opt.label} ({count})
+                                    {opt.label} {count}
                                   </button>
                                 );
                               })}
@@ -2076,9 +2119,16 @@ export function App() {
                                   const draftNote = fieldNoteDrafts[target.slug] ?? "";
                                   const telHref = extractTelHref(target.phone);
                                   const mapsUrl = buildAppleMapsUrl(target.address);
-                                  const notesList = target.notes ?? [];
+                                  const notesList = (target.notes ?? []).filter(
+                                    (n) => String(n.note ?? "").trim().length > 0
+                                  );
                                   const isListening = listeningShopSlug === target.slug;
                                   const isSaving = busyId === `field-note:${target.slug}`;
+                                  const canSave = validateFieldNoteSubmission({
+                                    note: draftNote,
+                                    currentStatus: canonicalStatus,
+                                    nextStatus: draftStatus,
+                                  }).ok;
 
                                   return (
                                     <div
@@ -2177,28 +2227,13 @@ export function App() {
                                           </div>
 
                                           {notesList.length > 0 && (
-                                            <div className="field-notes-history">
-                                              <div className="section-label" style={{ margin: 0 }}>
-                                                Saved Notes ({notesList.length})
-                                              </div>
+                                            <div className="field-notes-thread" data-testid="field-notes-thread">
                                               {notesList.map((n) => (
-                                                <div key={n.id} className="field-note-entry">
-                                                  <div className="field-note-meta">
-                                                    <span className={`field-status-pill status-${normalizeFieldOpsStatus(n.status)}`}>
-                                                      {fieldOpsStatusLabel(n.status)}
-                                                    </span>
-                                                    <span className="field-note-time">
-                                                      {new Date(n.created_at).toLocaleString([], {
-                                                        month: "short",
-                                                        day: "numeric",
-                                                        hour: "numeric",
-                                                        minute: "2-digit",
-                                                      })}
-                                                    </span>
+                                                <div key={n.id} className="field-note-line">
+                                                  <div className="field-note-time">
+                                                    {formatFieldNoteTimestamp(n.created_at)}
                                                   </div>
-                                                  {n.note && (
-                                                    <div className="field-note-text">{n.note}</div>
-                                                  )}
+                                                  <div className="field-note-text">{n.note}</div>
                                                 </div>
                                               ))}
                                             </div>
@@ -2239,7 +2274,7 @@ export function App() {
                                               <button
                                                 type="button"
                                                 className="primary-btn field-save-btn"
-                                                disabled={isSaving}
+                                                disabled={isSaving || !canSave}
                                                 onClick={() => void handleSaveFieldNote(target)}
                                               >
                                                 {isSaving ? "Saving…" : "Save Note / Update"}
@@ -2280,27 +2315,6 @@ export function App() {
                                 )}
                               </div>
                               <span className="iphone-tile-name">Field Ops</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              className={`iphone-tile studio-subapp-tile ${
-                                auditTrigger ? `is-${auditTrigger.status}` : ""
-                              }`}
-                              data-testid="studio-tile-audit"
-                              disabled={isAuditBusy || Boolean(auditTrigger)}
-                              onClick={() => void handleTrigger("audit_factory", "studio")}
-                            >
-                              <div className="iphone-app-icon">
-                                <span className="iphone-emoji" aria-hidden="true">🩺</span>
-                              </div>
-                              <span className="iphone-tile-name">
-                                {auditTrigger
-                                  ? auditTrigger.status === "running"
-                                    ? "Auditing…"
-                                    : "Queued…"
-                                  : "Audit Studio"}
-                              </span>
                             </button>
                           </div>
 
@@ -2391,7 +2405,8 @@ export function App() {
                       </div>
                     )}
 
-                    {selectedFactory.slug !== "contract-ops" && (() => {
+                    {selectedFactory.slug !== "contract-ops" &&
+                      selectedFactory.slug !== "studio" && (() => {
                       const isDismissed = (id: string) => {
                         const c = (tombstonedIds[id] || decisions[id]?.choice || "").toLowerCase();
                         return c === "done" || c === "snooze 3d" || c === "skip";
@@ -2403,9 +2418,6 @@ export function App() {
                           b.kind !== "dirty_worktree" &&
                           b.lane !== "in_flight" &&
                           !isDismissed(b.id)
-                      );
-                      const nextUpItems = selectedFactory.blockers.filter(
-                        (b) => b.kind === "next_up"
                       );
                       return (
                         <>
@@ -2445,25 +2457,11 @@ export function App() {
                               })}
                             </div>
                           )}
-
-                          {nextUpItems.length > 0 && (
-                            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                              <div className="section-label" style={{ margin: 0 }}>
-                                Next Up ({nextUpItems.length})
-                              </div>
-                              {nextUpItems.map((m) => (
-                                <div key={m.id} className="item-box">
-                                  <strong style={{ fontSize: 14 }}>{cleanDisplayText(m.title)}</strong>
-                                  <div className="muted">{cleanDisplayText(m.detail)}</div>
-                                </div>
-                              ))}
-                            </div>
-                          )}
                         </>
                       );
                     })()}
 
-                    {selectedFactory.slug !== "contract-ops" && (
+                    {selectedFactory.slug !== "contract-ops" && selectedFactory.slug !== "studio" && (
                       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                         <div className="section-label" style={{ margin: 0 }}>
                           Factory News Feed ({selectedFactory.news.length} stories · tap to drill down)

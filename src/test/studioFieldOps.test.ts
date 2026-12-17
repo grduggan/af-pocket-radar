@@ -1,13 +1,21 @@
 import { describe, expect, it } from "vitest";
 import { resolveFactoryHealth } from "../shared/factoryHealth";
 import {
+  appendSpeechTranscript,
   buildAppleMapsUrl,
   countOpenFieldOpsTargets,
   extractTelHref,
   fieldOpsStatusLabel,
+  formatFieldNoteTimestamp,
   mergeFieldNotesIntoTargets,
   normalizeFieldOpsStatus,
+  validateFieldNoteSubmission,
 } from "../shared/studioFieldOps";
+import {
+  startFreshSpeechRecognition,
+  stopActiveSpeechRecognition,
+  type SpeechRecognitionLike,
+} from "../client/speechDictation";
 import { triggerCommandLabel, validateTriggerInput } from "../shared/triggers";
 import type { StudioFieldNote, StudioFieldOpsTarget } from "../shared/types";
 
@@ -118,5 +126,111 @@ describe("Studio Field Ops helpers", () => {
     });
     expect(health.health).toBe("green");
     expect(health.activeBlockers).toBe(0);
+  });
+
+  it("rejects empty notes with unchanged status and excludes blank notes on status-only updates", () => {
+    expect(
+      validateFieldNoteSubmission({
+        note: "   ",
+        currentStatus: "pending",
+        nextStatus: "to_visit",
+      }).ok
+    ).toBe(false);
+
+    const statusOnly = validateFieldNoteSubmission({
+      note: "   ",
+      currentStatus: "to_visit",
+      nextStatus: "visited",
+    });
+    expect(statusOnly.ok).toBe(true);
+    expect(statusOnly.statusChanged).toBe(true);
+    expect(statusOnly.trimmedNote).toBe("");
+
+    const merged = mergeFieldNotesIntoTargets(baseTargets, [
+      {
+        id: "blank-status-only",
+        target_slug: "paragraphs-and-pages",
+        status: "visited",
+        note: "",
+        created_at: "2026-12-17T12:00:00.000Z",
+      },
+    ]);
+    expect(merged[0].status).toBe("visited");
+    expect(merged[0].notes).toEqual([]);
+  });
+
+  it("formats field note timestamps and appends speech transcripts cleanly", () => {
+    const formatted = formatFieldNoteTimestamp("2026-12-17T20:59:19.373Z");
+    expect(formatted).toMatch(/Dec 17 at \d{1,2}:\d{2} (AM|PM)/);
+    expect(appendSpeechTranscript("", "Heading out")).toBe("Heading out");
+    expect(appendSpeechTranscript("Heading out ", "in 5 mins")).toBe("Heading out in 5 mins");
+  });
+
+  it("creates a fresh SpeechRecognition instance and cleans up across consecutive start/stop cycles", () => {
+    const instances: FakeRecognition[] = [];
+    class FakeRecognition implements SpeechRecognitionLike {
+      continuous = false;
+      interimResults = false;
+      lang = "";
+      onresult: SpeechRecognitionLike["onresult"] = null;
+      onerror: SpeechRecognitionLike["onerror"] = null;
+      onend: SpeechRecognitionLike["onend"] = null;
+      started = 0;
+      stopped = 0;
+      aborted = 0;
+      constructor() {
+        instances.push(this);
+      }
+      start() {
+        this.started += 1;
+      }
+      stop() {
+        this.stopped += 1;
+        this.onend?.();
+      }
+      abort() {
+        this.aborted += 1;
+      }
+    }
+
+    const recognitionRef: { current: SpeechRecognitionLike | null } = { current: null };
+    const transcripts: string[] = [];
+    let finishedCount = 0;
+
+    // Cycle 1: start -> result -> stop
+    const ok1 = startFreshSpeechRecognition({
+      RecognitionCtor: FakeRecognition,
+      recognitionRef,
+      onTranscript: (t) => transcripts.push(t),
+      onFinish: () => {
+        finishedCount += 1;
+      },
+    });
+    expect(ok1).toBe(true);
+    expect(instances).toHaveLength(1);
+    expect(recognitionRef.current).toBe(instances[0]);
+    instances[0].onresult?.({ results: [[{ transcript: "First note" }]] });
+    stopActiveSpeechRecognition(recognitionRef);
+    expect(instances[0].stopped).toBe(1);
+    expect(recognitionRef.current).toBeNull();
+
+    // Cycle 2: start again -> result -> natural onend
+    const ok2 = startFreshSpeechRecognition({
+      RecognitionCtor: FakeRecognition,
+      recognitionRef,
+      onTranscript: (t) => transcripts.push(t),
+      onFinish: () => {
+        finishedCount += 1;
+      },
+    });
+    expect(ok2).toBe(true);
+    expect(instances).toHaveLength(2);
+    expect(instances[1]).not.toBe(instances[0]);
+    expect(recognitionRef.current).toBe(instances[1]);
+    instances[1].onresult?.({ results: [[{ transcript: "Second note" }]] });
+    instances[1].onend?.();
+    expect(recognitionRef.current).toBeNull();
+    expect(transcripts).toEqual(["First note", "Second note"]);
+    expect(finishedCount).toBe(1);
   });
 });

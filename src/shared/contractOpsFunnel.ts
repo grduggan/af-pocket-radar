@@ -113,10 +113,41 @@ const TERMINAL_CARD_STATUSES = new Set([
   "sent",
   "done",
   "closed",
+  "replied",
   "held_3d",
   "snoozed_3d",
+  "followup_3d",
   "snoozed",
 ]);
+
+export type CardWorkflowType = "EMAIL_REPLY" | "PORTAL_PLATFORM" | "PORTAL_ASSIST";
+
+export function resolveCardWorkflowType(
+  card: Pick<PasteCard, "workflow_type" | "card_type" | "channel" | "imap_ref">
+): CardWorkflowType {
+  const explicit = String(card.workflow_type || "").trim().toUpperCase();
+  if (explicit === "EMAIL_REPLY" || explicit === "PORTAL_PLATFORM" || explicit === "PORTAL_ASSIST") {
+    return explicit;
+  }
+  const cardType = String(card.card_type || "").trim().toUpperCase();
+  if (cardType !== "DEAL_REPLY") {
+    return "PORTAL_ASSIST";
+  }
+  const ch = String(card.channel || "").trim().toLowerCase();
+  if (ch === "portal") return "PORTAL_PLATFORM";
+  return card.imap_ref ? "EMAIL_REPLY" : "PORTAL_PLATFORM";
+}
+
+export function normalizeHistoryDirection(direction?: string): "INBOUND" | "OUTBOUND" {
+  return String(direction || "").trim().toLowerCase() === "inbound" ? "INBOUND" : "OUTBOUND";
+}
+
+export function formatHistoryChannelLabel(channel?: string): string {
+  const norm = String(channel || "").trim().toLowerCase();
+  if (norm.includes("playwright") || norm === "ats") return "🤖 Playwright";
+  if (norm.includes("portal")) return "🌐 Portal";
+  return "✉️ Email";
+}
 
 export function isCardPending(card: Pick<PasteCard, "status">): boolean {
   return !TERMINAL_CARD_STATUSES.has(String(card.status || "").trim().toLowerCase());

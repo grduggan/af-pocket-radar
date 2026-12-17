@@ -3,9 +3,13 @@ import {
   cleanFunnelText,
   computeContractOpsStatusStrip,
   filterFunnelLeadsByStage,
+  formatHistoryChannelLabel,
   FUNNEL_STAGES,
   getFunnelStageCount,
+  isCardPending,
+  normalizeHistoryDirection,
   partitionContractOpsCards,
+  resolveCardWorkflowType,
   resolveDealBadgeTone,
   resolveLeadHref,
 } from "../shared/contractOpsFunnel";
@@ -196,5 +200,45 @@ describe("Contract-Ops Funnel Helpers", () => {
       buffer: "4/15",
       nextWave: "11:30 PST",
     });
+  });
+
+  it("differentiates workflow_type, lifecycle transitions, and history labels", () => {
+    expect(
+      resolveCardWorkflowType({
+        workflow_type: "EMAIL_REPLY",
+        card_type: "DEAL_REPLY",
+        channel: "email",
+        imap_ref: "gmail:abc",
+      })
+    ).toBe("EMAIL_REPLY");
+    expect(
+      resolveCardWorkflowType({
+        workflow_type: "PORTAL_PLATFORM",
+        card_type: "DEAL_REPLY",
+        channel: "portal",
+        imap_ref: "imap:INBOX:133169",
+      })
+    ).toBe("PORTAL_PLATFORM");
+    expect(
+      resolveCardWorkflowType({
+        card_type: "PORTAL_ASSIST",
+        channel: "portal",
+      })
+    ).toBe("PORTAL_ASSIST");
+
+    expect(statusForChoice("Mark Replied")).toBe("replied");
+    expect(statusForChoice("Follow Up 3d")).toBe("followup_3d");
+    expect(statusForChoice("Pass")).toBe("closed");
+
+    expect(isCardPending({ status: "HOT" })).toBe(true);
+    expect(isCardPending({ status: "replied" })).toBe(false);
+    expect(isCardPending({ status: "followup_3d" })).toBe(false);
+    expect(isCardPending({ status: "closed" })).toBe(false);
+
+    expect(normalizeHistoryDirection("Inbound")).toBe("INBOUND");
+    expect(normalizeHistoryDirection("OUTBOUND")).toBe("OUTBOUND");
+    expect(formatHistoryChannelLabel("Email")).toBe("✉️ Email");
+    expect(formatHistoryChannelLabel("Portal")).toBe("🌐 Portal");
+    expect(formatHistoryChannelLabel("Playwright")).toBe("🤖 Playwright");
   });
 });

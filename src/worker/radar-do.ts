@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { defaultEmptySnapshot } from "../shared/defaults";
-import { mergeFieldNotesIntoTargets } from "../shared/studioFieldOps";
+import { mergeFieldNotesIntoTargets, validateFieldNoteSubmission } from "../shared/studioFieldOps";
 import { VALID_TRIGGER_STATUSES, validateTriggerInput } from "../shared/triggers";
 import type {
   CompletedEntry,
@@ -146,6 +146,21 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         error TEXT
       );
     `);
+
+    const purgedFlag = this.sql
+      .exec<{ value: string }>("SELECT value FROM kv_store WHERE key = 'field_notes_purged_v2'")
+      .toArray();
+    if (!purgedFlag.length) {
+      this.sql.exec(`
+        DELETE FROM field_notes WHERE TRIM(note) = '';
+        DELETE FROM field_notes
+        WHERE TRIM(note) != ''
+          AND rowid NOT IN (
+            SELECT MIN(rowid) FROM field_notes WHERE TRIM(note) != '' GROUP BY target_slug, TRIM(note)
+          );
+        INSERT OR REPLACE INTO kv_store (key, value, updated_at) VALUES ('field_notes_purged_v2', '1', datetime('now'));
+      `);
+    }
   }
 
   private loadSnapshot(): PocketSnapshot {
@@ -789,12 +804,15 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         slug === "contract-ops" &&
         (choice === "Mark Applied" ||
           choice === "Mark Sent" ||
+          choice === "Mark Replied" ||
           choice === "Mark Done" ||
           choice === "Mark Sent / Done" ||
           choice === "Done" ||
           choice === "Snooze 3d" ||
+          choice === "Follow Up 3d" ||
           choice === "Hold 3d" ||
-          choice === "Skip")
+          choice === "Skip" ||
+          choice === "Pass")
       ) {
         const snap = this.loadSnapshot();
         const coFac = snap.factories.find((f) => f.slug === "contract-ops");
@@ -1086,7 +1104,19 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         return jsonResponse({ ok: false, error: "target_slug and status are required" }, 400);
       }
       const id = String(body.id ?? "").trim() || crypto.randomUUID();
-      const note = String(body.note ?? "").trim();
+      const currentState = this.loadState();
+      const currentTarget = (currentState.snapshot.studio_field_ops ?? []).find(
+        (t) => t.slug === targetSlug
+      );
+      const validation = validateFieldNoteSubmission({
+        note: body.note,
+        currentStatus: currentTarget?.status ?? "",
+        nextStatus: status,
+      });
+      if (!validation.ok) {
+        return jsonResponse({ ok: false, error: validation.error }, 400);
+      }
+      const note = validation.trimmedNote;
       const createdAt = String(body.created_at ?? "").trim() || new Date().toISOString();
 
       this.sql.exec(

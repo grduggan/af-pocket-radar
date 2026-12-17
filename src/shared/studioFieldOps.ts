@@ -62,8 +62,52 @@ export function buildAppleMapsUrl(address: string): string {
 }
 
 /**
+ * Validates whether a Field Ops note/status submission has an actual change.
+ */
+export function validateFieldNoteSubmission(input: {
+  note: string | undefined | null;
+  currentStatus: string | undefined | null;
+  nextStatus: string | undefined | null;
+}): { ok: boolean; trimmedNote: string; statusChanged: boolean; error?: string } {
+  const trimmedNote = String(input.note ?? "").trim();
+  const statusChanged =
+    normalizeFieldOpsStatus(input.nextStatus) !== normalizeFieldOpsStatus(input.currentStatus);
+  if (!trimmedNote && !statusChanged) {
+    return {
+      ok: false,
+      trimmedNote,
+      statusChanged,
+      error: "Enter a note or change status before saving.",
+    };
+  }
+  return { ok: true, trimmedNote, statusChanged };
+}
+
+/**
+ * Appends dictated speech text to an existing draft without double spaces.
+ */
+export function appendSpeechTranscript(existingDraft: string, transcript: string): string {
+  const base = existingDraft.trimEnd();
+  const clean = transcript.trim();
+  if (!clean) return base;
+  return base ? `${base} ${clean}` : clean;
+}
+
+/**
+ * Formats an ISO timestamp into compact field-thread style: "Dec 17 at 12:59 PM".
+ */
+export function formatFieldNoteTimestamp(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const datePart = d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  const timePart = d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+  return `${datePart} at ${timePart}`;
+}
+
+/**
  * Merges persisted/unsynced StudioFieldNote rows into StudioFieldOpsTarget items,
- * deduplicating notes by `id`, sorting chronologically, and applying the latest note status.
+ * deduplicating notes by `id`, filtering empty-text notes from the thread,
+ * sorting chronologically, and applying the latest note status.
  */
 export function mergeFieldNotesIntoTargets(
   targets: readonly StudioFieldOpsTarget[],
@@ -85,6 +129,7 @@ export function mergeFieldNotesIntoTargets(
       const dedupedMap = new Map<string, StudioFieldNote>();
       for (const item of [...existing, ...incoming]) {
         if (!item?.id) continue;
+        if (String(item.note ?? "").trim().length === 0) continue;
         dedupedMap.set(item.id, item);
       }
       const mergedNotes = Array.from(dedupedMap.values()).sort((a, b) =>
