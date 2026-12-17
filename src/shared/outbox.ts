@@ -9,6 +9,8 @@ export const DEFAULT_CHANNEL_CHOICES: Record<string, string[]> = {
 export const STATUS_PILL_MAP: Record<string, string> = {
   Applied: "applied",
   "Mark Applied": "applied",
+  "Mark Sent": "sent",
+  "Mark Done": "done",
   "Link 404": "link_404",
   "Hold 3d": "held_3d",
   Skip: "skipped",

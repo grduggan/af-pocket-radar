@@ -25,6 +25,7 @@ export interface NewsStory {
 
 export interface PasteCard {
   id: string;
+  card_type?: "DEAL_REPLY" | "PORTAL_ASSIST" | string;
   title: string;
   company: string;
   role: string;
@@ -35,6 +36,10 @@ export interface PasteCard {
   paste_pitch: string;
   resume_pdf?: string;
   status: string;
+  deal_value?: string;
+  next_action?: string;
+  guided_reply?: string;
+  imap_ref?: string;
 }
 
 export interface DispatchLogEntry {

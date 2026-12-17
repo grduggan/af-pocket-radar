@@ -14,9 +14,12 @@ import {
 import { campusTheme } from "../shared/factoryPalette";
 import {
   cleanFunnelText,
+  computeContractOpsStatusStrip,
   filterFunnelLeadsByStage,
   FUNNEL_STAGES,
   getFunnelStageCount,
+  partitionContractOpsCards,
+  resolveDealBadgeTone,
   resolveLeadHref,
 } from "../shared/contractOpsFunnel";
 import { resolveQueueChoices } from "../shared/outbox";
@@ -114,6 +117,9 @@ export function App() {
   const [expandedNewsId, setExpandedNewsId] = useState<string | null>(null);
   const [armedWaveDispatch, setArmedWaveDispatch] = useState(false);
   const [funnelStage, setFunnelStage] = useState<ContractOpsFunnelStage | null>(null);
+  const [contractOpsTab, setContractOpsTab] = useState<"deals" | "portals" | "funnel">("deals");
+  const [expandedReplyIds, setExpandedReplyIds] = useState<Record<string, boolean>>({});
+  const [copiedCardId, setCopiedCardId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
   const [chatText, setChatText] = useState("");
@@ -330,7 +336,7 @@ export function App() {
     }
   };
 
-  const handleCopyText = async (text: string, target: string) => {
+  const handleCopyText = async (text: string, target: string, cardId?: string) => {
     try {
       if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(text);
@@ -344,6 +350,12 @@ export function App() {
         ta.select();
         document.execCommand("copy");
         document.body.removeChild(ta);
+      }
+      if (cardId) {
+        setCopiedCardId(cardId);
+        window.setTimeout(() => {
+          setCopiedCardId((prev) => (prev === cardId ? null : prev));
+        }, 2200);
       }
       setStatusBanner(`Copied: ${target}`);
     } catch {
@@ -1223,17 +1235,12 @@ export function App() {
                       const isWaveBusy =
                         busyId === "trigger:contract_ops_dispatch_live:contract-ops";
                       const readyCount = wave?.ready_count ?? 0;
-                      const pendingPasteCards = (selectedFactory.paste_cards ?? []).filter(
-                        (c) => c.status !== "applied" && c.status !== "skipped"
+                      const { dealReplies, portalAssists } = partitionContractOpsCards(
+                        selectedFactory.paste_cards
                       );
                       const dispatchLog = selectedFactory.dispatch_log ?? [];
-                      const emailsSentCount = dispatchLog.filter(
-                        (e) => e.channel === "EMAIL"
-                      ).length;
-                      const repliesCount = dispatchLog.filter((e) =>
-                        /replied|reply|accepted|inbound|assessment/i.test(e.status)
-                      ).length;
                       const funnel = state?.snapshot.contract_ops_funnel;
+                      const statusStrip = computeContractOpsStatusStrip(funnel, wave, dealReplies);
                       const funnelLeads = funnel?.leads ?? [];
                       const minScore = funnel?.min_dispatch_score ?? 75;
                       const activeStageMeta = funnelStage
@@ -1242,314 +1249,509 @@ export function App() {
                       const filteredFunnelLeads = funnelStage
                         ? filterFunnelLeadsByStage(funnelLeads, funnelStage, minScore)
                         : [];
-                      const capUsed = funnel?.summary?.daily_cap_used ?? 0;
-                      const capLimit = funnel?.summary?.daily_cap_limit ?? 25;
+
                       return (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                          <div className="item-box queue-card" data-testid="contract-ops-funnel-card">
-                            <div className="queue-card-head">
-                              <strong style={{ fontSize: 14 }}>Contract-Ops Pipeline</strong>
-                              <span
-                                className="queue-channel-pill"
-                                data-testid="contract-ops-daily-cap"
-                              >
-                                Daily Cap {capUsed}/{capLimit}
-                              </span>
+                        <div className="co-shell" data-testid="contract-ops-view">
+                          {/* Compact 4-Pill Status Strip */}
+                          <div className="co-status-strip" data-testid="contract-ops-status-strip">
+                            <div className="co-status-pill">
+                              <span className="co-status-label">Sent Today</span>
+                              <span className="co-status-val">{statusStrip.sentToday}</span>
                             </div>
-                            {funnel ? (
-                              <>
-                                <div className="funnel-stage-grid">
-                                  {FUNNEL_STAGES.map((stage) => {
-                                    const count = getFunnelStageCount(funnel, stage.id);
-                                    const isActive = funnelStage === stage.id;
-                                    return (
-                                      <button
-                                        key={stage.id}
-                                        type="button"
-                                        data-testid={`funnel-stage-${stage.id}`}
-                                        aria-pressed={isActive}
-                                        className={`funnel-stage-btn${isActive ? " is-active" : ""}`}
-                                        onClick={() =>
-                                          setFunnelStage((prev) =>
-                                            prev === stage.id ? null : stage.id
-                                          )
-                                        }
-                                      >
-                                        <span className="funnel-stage-count">{count}</span>
-                                        <span className="funnel-stage-label">{stage.label}</span>
-                                      </button>
-                                    );
-                                  })}
+                            <div className="co-status-pill is-hot">
+                              <span className="co-status-label">Hot Deals</span>
+                              <span className="co-status-val">{statusStrip.hotDeals}</span>
+                            </div>
+                            <div className="co-status-pill">
+                              <span className="co-status-label">Buffer</span>
+                              <span className="co-status-val">{statusStrip.buffer}</span>
+                            </div>
+                            <div className="co-status-pill">
+                              <span className="co-status-label">Next Wave</span>
+                              <span className="co-status-val">{statusStrip.nextWave}</span>
+                            </div>
+                          </div>
+
+                          {/* Segmented Tabs: Deals | Portals | Funnel */}
+                          <div className="co-seg-tabs" role="tablist" aria-label="Contract Ops sections">
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={contractOpsTab === "deals"}
+                              data-testid="co-tab-deals"
+                              className={`co-seg-tab${contractOpsTab === "deals" ? " is-active" : ""}`}
+                              onClick={() => setContractOpsTab("deals")}
+                            >
+                              Deals ({dealReplies.length})
+                            </button>
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={contractOpsTab === "portals"}
+                              data-testid="co-tab-portals"
+                              className={`co-seg-tab${contractOpsTab === "portals" ? " is-active" : ""}`}
+                              onClick={() => setContractOpsTab("portals")}
+                            >
+                              Portals ({portalAssists.length})
+                            </button>
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={contractOpsTab === "funnel"}
+                              data-testid="co-tab-funnel"
+                              className={`co-seg-tab${contractOpsTab === "funnel" ? " is-active" : ""}`}
+                              onClick={() => setContractOpsTab("funnel")}
+                            >
+                              Funnel
+                            </button>
+                          </div>
+
+                          {/* Tab 1: Priority Deal Deck (DEAL_REPLY) */}
+                          {contractOpsTab === "deals" && (
+                            <div className="co-deck" data-testid="co-deals-deck">
+                              {dealReplies.length === 0 ? (
+                                <div className="item-box co-card co-empty" data-testid="co-deals-empty">
+                                  <strong>No active deal replies right now</strong>
+                                  <span className="muted" style={{ fontSize: 13 }}>
+                                    Tap Check Email above or inspect Portals / Funnel tabs.
+                                  </span>
                                 </div>
-                                {funnelStage && activeStageMeta && (
-                                  <div
-                                    className="funnel-drawer"
-                                    data-testid="contract-ops-funnel-drawer"
-                                  >
-                                    <div className="funnel-drawer-head">
-                                      <strong style={{ fontSize: 13 }}>
-                                        {activeStageMeta.label} ({filteredFunnelLeads.length})
-                                      </strong>
-                                      <button
-                                        type="button"
-                                        className="ghost-btn"
-                                        data-testid="funnel-drawer-close"
-                                        onClick={() => setFunnelStage(null)}
-                                      >
-                                        Close
-                                      </button>
-                                    </div>
-                                    {filteredFunnelLeads.length === 0 ? (
-                                      <div className="muted" style={{ fontSize: 12 }}>
-                                        No leads in {activeStageMeta.label} yet.
-                                      </div>
-                                    ) : (
-                                      <div className="funnel-lead-list">
-                                        {filteredFunnelLeads.map((lead) => {
-                                          const href = resolveLeadHref(lead);
-                                          return (
-                                            <div
-                                              key={`${lead.id}-${lead.company}-${lead.role}`}
-                                              className="funnel-lead-row"
-                                              data-testid="funnel-lead-row"
-                                            >
-                                              <div className="queue-card-head">
-                                                <strong style={{ fontSize: 13 }}>
-                                                  {cleanFunnelText(lead.company) || "Unknown"}
-                                                </strong>
-                                                <div className="funnel-lead-badges">
-                                                  <span className="queue-channel-pill">
-                                                    {lead.score !== null && lead.score !== undefined
-                                                      ? `${Math.round(lead.score)}`
-                                                      : "—"}
-                                                  </span>
-                                                  <span className="prompt-status-pill">
-                                                    {lead.status || "QUEUED"}
-                                                  </span>
-                                                </div>
-                                              </div>
-                                              <div style={{ fontSize: 12 }}>
-                                                {cleanFunnelText(lead.role)}
-                                              </div>
-                                              <div className="muted" style={{ fontSize: 11 }}>
-                                                {cleanFunnelText(lead.channel)}
-                                              </div>
-                                              {cleanFunnelText(lead.reply_status) && (
-                                                <div style={{ fontSize: 11, color: "#93c5fd" }}>
-                                                  {cleanFunnelText(lead.reply_status)}
-                                                </div>
-                                              )}
-                                              <div className="funnel-lead-foot">
-                                                <span className="muted" style={{ fontSize: 11 }}>
-                                                  {lead.submitted_at
-                                                    ? `Sent ${lead.submitted_at}`
-                                                    : "Queued"}
-                                                  {lead.last_followup_at
-                                                    ? ` · Follow-up ${lead.last_followup_at}`
-                                                    : ""}
-                                                </span>
-                                                {href && (
-                                                  <a
-                                                    href={href}
-                                                    target="_blank"
-                                                    rel="noopener noreferrer"
-                                                    className="funnel-ext-link"
-                                                  >
-                                                    Open ↗
-                                                  </a>
-                                                )}
-                                              </div>
-                                            </div>
-                                          );
-                                        })}
-                                      </div>
-                                    )}
-                                  </div>
-                                )}
-                              </>
-                            ) : (
-                              <div className="muted" style={{ fontSize: 12 }}>
-                                Funnel telemetry pending next pocket_sync heartbeat.
-                              </div>
-                            )}
-                          </div>
-
-                          <div className="stat-bar-3" data-testid="contract-ops-stat-bar">
-                            <div className="stat-cell">
-                              <span className="stat-value">{emailsSentCount}</span>
-                              <span className="stat-label">Emails Sent</span>
-                            </div>
-                            <div className="stat-cell">
-                              <span className="stat-value">{pendingPasteCards.length}</span>
-                              <span className="stat-label">Paste Cards</span>
-                            </div>
-                            <div className="stat-cell">
-                              <span className="stat-value">{repliesCount}</span>
-                              <span className="stat-label">Replies</span>
-                            </div>
-                          </div>
-
-                          <div className="item-box queue-card" data-testid="contract-ops-dispatch-wave">
-                            <div className="queue-card-head">
-                              <strong style={{ fontSize: 14 }}>Dispatch Wave</strong>
-                              <span className="queue-channel-pill">
-                                {wave
-                                  ? `${wave.email_direct_count} EMAIL_DIRECT · ${wave.ats_count} ATS`
-                                  : "No queue"}
-                              </span>
-                            </div>
-                            <div className="muted" style={{ fontSize: 12 }}>
-                              {wave
-                                ? `${wave.queue_file} · ${readyCount} automated target(s) ready`
-                                : "Run dispatch_router.py to stage EMAIL_DIRECT / ATS targets."}
-                            </div>
-                            <div className="pill-row">
-                              {waveTrigger ? (
-                                <button
-                                  type="button"
-                                  disabled
-                                  className={`pill-btn recon-btn is-${waveTrigger.status}`}
-                                  data-testid="fire-wave-btn"
-                                >
-                                  <span className="recon-dot" aria-hidden="true" />
-                                  {waveTrigger.status === "running"
-                                    ? "Wave Running…"
-                                    : "Wave Queued…"}
-                                </button>
-                              ) : !armedWaveDispatch ? (
-                                <button
-                                  type="button"
-                                  disabled={isWaveBusy || readyCount === 0}
-                                  className="pill-btn pill-primary"
-                                  data-testid="fire-wave-arm-btn"
-                                  onClick={() => setArmedWaveDispatch(true)}
-                                >
-                                  Fire Approved Dispatch Wave ({readyCount})
-                                </button>
                               ) : (
-                                <>
-                                  <button
-                                    type="button"
-                                    disabled={isWaveBusy}
-                                    className="pill-btn pill-primary"
-                                    data-testid="fire-wave-confirm-btn"
-                                    onClick={() => {
-                                      setArmedWaveDispatch(false);
-                                      void handleTrigger(
-                                        "contract_ops_dispatch_live",
-                                        "contract-ops"
-                                      );
-                                    }}
-                                  >
-                                    Tap Again to Confirm Fire ({readyCount})
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="pill-btn"
-                                    onClick={() => setArmedWaveDispatch(false)}
-                                  >
-                                    Cancel
-                                  </button>
-                                </>
-                              )}
-                            </div>
-                          </div>
+                                dealReplies.map((card) => {
+                                  const tone = resolveDealBadgeTone(card.status);
+                                  const replyText = card.guided_reply || card.paste_pitch || "";
+                                  const isExpanded = Boolean(expandedReplyIds[card.id]);
+                                  const isCopied = copiedCardId === card.id;
+                                  const isHttpUrl = /^https?:\/\//i.test(card.url || "");
+                                  const entityName = cleanDisplayText(card.company || card.title);
+                                  const roleName = cleanDisplayText(card.role);
+                                  const dealValue = cleanDisplayText(card.deal_value ?? "");
+                                  const nextAction = cleanDisplayText(
+                                    card.next_action || card.assist_reason || ""
+                                  );
 
-                          {dispatchLog.length > 0 && (
-                            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                              <div className="section-label" style={{ margin: 0 }}>
-                                Recent Dispatches ({dispatchLog.length})
-                              </div>
-                              {dispatchLog.slice(0, 12).map((entry) => (
-                                <div key={entry.id} className="item-box queue-card">
-                                  <div className="queue-card-head">
-                                    <strong style={{ fontSize: 13 }}>{entry.company}</strong>
-                                    <span className="queue-channel-pill">{entry.channel}</span>
-                                  </div>
-                                  <div className="muted" style={{ fontSize: 12 }}>
-                                    {entry.role}
-                                  </div>
-                                  <div className="muted" style={{ fontSize: 11 }}>
-                                    {entry.timestamp}
-                                  </div>
-                                </div>
-                              ))}
+                                  return (
+                                    <div
+                                      key={card.id}
+                                      className={`item-box co-card is-${tone}`}
+                                      data-testid={`deal-card-${card.id}`}
+                                    >
+                                      <div className="co-card-top">
+                                        <span className={`co-deal-badge is-${tone}`}>
+                                          {String(card.status || "WARM").toUpperCase()}
+                                        </span>
+                                        {dealValue && (
+                                          <span className="co-value-pill" data-testid="deal-value-pill">
+                                            {dealValue}
+                                          </span>
+                                        )}
+                                      </div>
+
+                                      <div className="co-card-entity">
+                                        <strong className="co-entity-title">{entityName}</strong>
+                                        {roleName && (
+                                          <span className="co-entity-role">{roleName}</span>
+                                        )}
+                                      </div>
+
+                                      {nextAction && (
+                                        <div className="co-next-step" data-testid="deal-next-action">
+                                          <span className="co-next-label">Next:</span> {nextAction}
+                                        </div>
+                                      )}
+
+                                      {isExpanded && replyText && (
+                                        <div
+                                          className="queue-inline-text co-reply-preview"
+                                          data-testid={`reply-preview-${card.id}`}
+                                        >
+                                          {replyText}
+                                        </div>
+                                      )}
+
+                                      <div className="co-actions-row">
+                                        {replyText && (
+                                          <button
+                                            type="button"
+                                            className={`pill-btn pill-primary co-btn-grow${
+                                              isCopied ? " is-copied" : ""
+                                            }`}
+                                            data-testid={`copy-reply-${card.id}`}
+                                            onClick={() =>
+                                              void handleCopyText(replyText, entityName, card.id)
+                                            }
+                                          >
+                                            {isCopied ? "✓ Copied!" : "Copy Reply"}
+                                          </button>
+                                        )}
+                                        {replyText && (
+                                          <button
+                                            type="button"
+                                            className="pill-btn"
+                                            aria-expanded={isExpanded}
+                                            data-testid={`toggle-preview-${card.id}`}
+                                            onClick={() =>
+                                              setExpandedReplyIds((prev) => ({
+                                                ...prev,
+                                                [card.id]: !prev[card.id],
+                                              }))
+                                            }
+                                          >
+                                            {isExpanded ? "Hide Reply" : "Preview"}
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          disabled={busyId === card.id}
+                                          className="pill-btn"
+                                          data-testid={`mark-sent-${card.id}`}
+                                          onClick={() =>
+                                            void handleQueueAction(
+                                              "contract-ops",
+                                              {
+                                                id: card.id,
+                                                factory: "contract-ops",
+                                                target: card.title || entityName,
+                                                channel: "deal_reply",
+                                                apply_url: card.url,
+                                                clipboard_text: replyText,
+                                                status: card.status,
+                                              },
+                                              "Mark Sent"
+                                            )
+                                          }
+                                        >
+                                          {busyId === card.id ? "Saving…" : "Mark Sent / Done"}
+                                        </button>
+                                        {isHttpUrl && (
+                                          <a
+                                            href={card.url}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            className="pill-btn queue-link-btn"
+                                          >
+                                            Open ↗
+                                          </a>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })
+                              )}
                             </div>
                           )}
 
-                          {pendingPasteCards.length > 0 && (
-                            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                              <div className="section-label" style={{ margin: 0 }}>
-                                Paste Cards · PORTAL_ASSIST ({pendingPasteCards.length})
-                              </div>
-                              {pendingPasteCards.map((card) => {
-                                const isHttpUrl = /^https?:\/\//i.test(card.url);
-                                return (
-                                  <div key={card.id} className="item-box queue-card">
-                                    <div className="queue-card-head">
-                                      <strong style={{ fontSize: 14 }}>
-                                        {card.title || `${card.company} — ${card.role}`}
-                                      </strong>
-                                      <span className="queue-channel-pill">
-                                        {card.score != null ? `${card.score}` : "PORTAL"}
-                                      </span>
-                                    </div>
-                                    {card.assist_reason && (
-                                      <div className="muted" style={{ fontSize: 11 }}>
-                                        {card.assist_reason}
+                          {/* Tab 2: Secondary Portal Assists (PORTAL_ASSIST) */}
+                          {contractOpsTab === "portals" && (
+                            <div className="co-deck" data-testid="co-portals-deck">
+                              {portalAssists.length === 0 ? (
+                                <div className="item-box co-card co-empty" data-testid="co-portals-empty">
+                                  <strong>No manual portal assists queued</strong>
+                                  <span className="muted" style={{ fontSize: 13 }}>
+                                    Automated ATS &amp; Email waves handle eligible leads automatically.
+                                  </span>
+                                </div>
+                              ) : (
+                                portalAssists.map((card) => {
+                                  const isHttpUrl = /^https?:\/\//i.test(card.url || "");
+                                  const isCopied = copiedCardId === card.id;
+                                  return (
+                                    <div key={card.id} className="item-box co-card">
+                                      <div className="queue-card-head">
+                                        <strong style={{ fontSize: 15 }}>
+                                          {cleanDisplayText(
+                                            card.title || `${card.company} — ${card.role}`
+                                          )}
+                                        </strong>
+                                        <span className="queue-channel-pill">
+                                          {card.score != null ? `${card.score}` : "PORTAL"}
+                                        </span>
                                       </div>
-                                    )}
-                                    {card.paste_pitch && (
-                                      <div className="queue-inline-text">{card.paste_pitch}</div>
-                                    )}
-                                    <div className="pill-row">
+                                      {card.assist_reason && (
+                                        <div className="muted" style={{ fontSize: 13 }}>
+                                          {cleanDisplayText(card.assist_reason)}
+                                        </div>
+                                      )}
                                       {card.paste_pitch && (
+                                        <div className="queue-inline-text">{card.paste_pitch}</div>
+                                      )}
+                                      <div className="co-actions-row">
+                                        {card.paste_pitch && (
+                                          <button
+                                            type="button"
+                                            className={`pill-btn pill-primary co-btn-grow${
+                                              isCopied ? " is-copied" : ""
+                                            }`}
+                                            onClick={() =>
+                                              void handleCopyText(
+                                                card.paste_pitch,
+                                                card.company,
+                                                card.id
+                                              )
+                                            }
+                                          >
+                                            {isCopied ? "✓ Copied!" : "Copy Pitch"}
+                                          </button>
+                                        )}
+                                        {isHttpUrl && (
+                                          <a
+                                            href={card.url}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            className="pill-btn queue-link-btn"
+                                          >
+                                            Open Link
+                                          </a>
+                                        )}
                                         <button
                                           type="button"
-                                          className="pill-btn pill-primary"
+                                          disabled={busyId === card.id}
+                                          className="pill-btn"
                                           onClick={() =>
-                                            void handleCopyText(card.paste_pitch, card.company)
+                                            void handleQueueAction(
+                                              "contract-ops",
+                                              {
+                                                id: card.id,
+                                                factory: "contract-ops",
+                                                target: card.title,
+                                                channel: "portal",
+                                                apply_url: card.url,
+                                                clipboard_text: card.paste_pitch,
+                                                status: card.status,
+                                              },
+                                              "Mark Applied"
+                                            )
                                           }
                                         >
-                                          Copy Pitch
+                                          Mark Applied
                                         </button>
-                                      )}
-                                      {isHttpUrl && (
-                                        <a
-                                          href={card.url}
-                                          target="_blank"
-                                          rel="noopener noreferrer"
-                                          className="pill-btn queue-link-btn"
-                                        >
-                                          Open Link
-                                        </a>
-                                      )}
+                                      </div>
+                                    </div>
+                                  );
+                                })
+                              )}
+                            </div>
+                          )}
+
+                          {/* Tab 3: Funnel Breakdown + Dispatch Wave + Recent Dispatches */}
+                          {contractOpsTab === "funnel" && (
+                            <div className="co-deck" data-testid="co-funnel-deck">
+                              <div className="item-box co-card" data-testid="contract-ops-funnel-card">
+                                <div className="queue-card-head">
+                                  <strong style={{ fontSize: 14 }}>Contract-Ops Pipeline</strong>
+                                  <span
+                                    className="queue-channel-pill"
+                                    data-testid="contract-ops-daily-cap"
+                                  >
+                                    Daily Cap {statusStrip.sentToday}
+                                  </span>
+                                </div>
+                                {funnel ? (
+                                  <>
+                                    <div className="funnel-stage-grid">
+                                      {FUNNEL_STAGES.map((stage) => {
+                                        const count = getFunnelStageCount(funnel, stage.id);
+                                        const isActive = funnelStage === stage.id;
+                                        return (
+                                          <button
+                                            key={stage.id}
+                                            type="button"
+                                            data-testid={`funnel-stage-${stage.id}`}
+                                            aria-pressed={isActive}
+                                            className={`funnel-stage-btn${isActive ? " is-active" : ""}`}
+                                            onClick={() =>
+                                              setFunnelStage((prev) =>
+                                                prev === stage.id ? null : stage.id
+                                              )
+                                            }
+                                          >
+                                            <span className="funnel-stage-count">{count}</span>
+                                            <span className="funnel-stage-label">{stage.label}</span>
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                    {funnelStage && activeStageMeta && (
+                                      <div
+                                        className="funnel-drawer"
+                                        data-testid="contract-ops-funnel-drawer"
+                                      >
+                                        <div className="funnel-drawer-head">
+                                          <strong style={{ fontSize: 13 }}>
+                                            {activeStageMeta.label} ({filteredFunnelLeads.length})
+                                          </strong>
+                                          <button
+                                            type="button"
+                                            className="ghost-btn"
+                                            data-testid="funnel-drawer-close"
+                                            onClick={() => setFunnelStage(null)}
+                                          >
+                                            Close
+                                          </button>
+                                        </div>
+                                        {filteredFunnelLeads.length === 0 ? (
+                                          <div className="muted" style={{ fontSize: 12 }}>
+                                            No leads in {activeStageMeta.label} yet.
+                                          </div>
+                                        ) : (
+                                          <div className="funnel-lead-list">
+                                            {filteredFunnelLeads.map((lead) => {
+                                              const href = resolveLeadHref(lead);
+                                              return (
+                                                <div
+                                                  key={`${lead.id}-${lead.company}-${lead.role}`}
+                                                  className="funnel-lead-row"
+                                                  data-testid="funnel-lead-row"
+                                                >
+                                                  <div className="queue-card-head">
+                                                    <strong style={{ fontSize: 13 }}>
+                                                      {cleanFunnelText(lead.company) || "Unknown"}
+                                                    </strong>
+                                                    <div className="funnel-lead-badges">
+                                                      <span className="queue-channel-pill">
+                                                        {lead.score !== null &&
+                                                        lead.score !== undefined
+                                                          ? `${Math.round(lead.score)}`
+                                                          : "—"}
+                                                      </span>
+                                                      <span className="prompt-status-pill">
+                                                        {lead.status || "QUEUED"}
+                                                      </span>
+                                                    </div>
+                                                  </div>
+                                                  <div style={{ fontSize: 12 }}>
+                                                    {cleanFunnelText(lead.role)}
+                                                  </div>
+                                                  <div className="muted" style={{ fontSize: 11 }}>
+                                                    {cleanFunnelText(lead.channel)}
+                                                  </div>
+                                                  {cleanFunnelText(lead.reply_status) && (
+                                                    <div style={{ fontSize: 11, color: "#93c5fd" }}>
+                                                      {cleanFunnelText(lead.reply_status)}
+                                                    </div>
+                                                  )}
+                                                  <div className="funnel-lead-foot">
+                                                    <span className="muted" style={{ fontSize: 11 }}>
+                                                      {lead.submitted_at
+                                                        ? `Sent ${lead.submitted_at}`
+                                                        : "Queued"}
+                                                      {lead.last_followup_at
+                                                        ? ` · Follow-up ${lead.last_followup_at}`
+                                                        : ""}
+                                                    </span>
+                                                    {href && (
+                                                      <a
+                                                        href={href}
+                                                        target="_blank"
+                                                        rel="noopener noreferrer"
+                                                        className="funnel-ext-link"
+                                                      >
+                                                        Open ↗
+                                                      </a>
+                                                    )}
+                                                  </div>
+                                                </div>
+                                              );
+                                            })}
+                                          </div>
+                                        )}
+                                      </div>
+                                    )}
+                                  </>
+                                ) : (
+                                  <div className="muted" style={{ fontSize: 12 }}>
+                                    Funnel telemetry pending next pocket_sync heartbeat.
+                                  </div>
+                                )}
+                              </div>
+
+                              <div className="item-box co-card" data-testid="contract-ops-dispatch-wave">
+                                <div className="queue-card-head">
+                                  <strong style={{ fontSize: 14 }}>Dispatch Wave</strong>
+                                  <span className="queue-channel-pill">
+                                    {wave
+                                      ? `${wave.email_direct_count} EMAIL · ${wave.ats_count} ATS`
+                                      : "No queue"}
+                                  </span>
+                                </div>
+                                <div className="muted" style={{ fontSize: 12 }}>
+                                  {wave
+                                    ? `${wave.queue_file} · ${readyCount} automated target(s) ready`
+                                    : "Run dispatch_router.py to stage EMAIL_DIRECT / ATS targets."}
+                                </div>
+                                <div className="pill-row">
+                                  {waveTrigger ? (
+                                    <button
+                                      type="button"
+                                      disabled
+                                      className={`pill-btn recon-btn is-${waveTrigger.status}`}
+                                      data-testid="fire-wave-btn"
+                                    >
+                                      <span className="recon-dot" aria-hidden="true" />
+                                      {waveTrigger.status === "running"
+                                        ? "Wave Running…"
+                                        : "Wave Queued…"}
+                                    </button>
+                                  ) : !armedWaveDispatch ? (
+                                    <button
+                                      type="button"
+                                      disabled={isWaveBusy || readyCount === 0}
+                                      className="pill-btn pill-primary"
+                                      data-testid="fire-wave-arm-btn"
+                                      onClick={() => setArmedWaveDispatch(true)}
+                                    >
+                                      Fire Approved Dispatch Wave ({readyCount})
+                                    </button>
+                                  ) : (
+                                    <>
                                       <button
                                         type="button"
-                                        disabled={busyId === card.id}
-                                        className="pill-btn"
-                                        onClick={() =>
-                                          void handleQueueAction(
-                                            "contract-ops",
-                                            {
-                                              id: card.id,
-                                              factory: "contract-ops",
-                                              target: card.title,
-                                              channel: "portal",
-                                              apply_url: card.url,
-                                              clipboard_text: card.paste_pitch,
-                                              status: card.status,
-                                            },
-                                            "Mark Applied"
-                                          )
-                                        }
+                                        disabled={isWaveBusy}
+                                        className="pill-btn pill-primary"
+                                        data-testid="fire-wave-confirm-btn"
+                                        onClick={() => {
+                                          setArmedWaveDispatch(false);
+                                          void handleTrigger(
+                                            "contract_ops_dispatch_live",
+                                            "contract-ops"
+                                          );
+                                        }}
                                       >
-                                        Mark Applied
+                                        Tap Again to Confirm Fire ({readyCount})
                                       </button>
-                                    </div>
+                                      <button
+                                        type="button"
+                                        className="pill-btn"
+                                        onClick={() => setArmedWaveDispatch(false)}
+                                      >
+                                        Cancel
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+
+                              {dispatchLog.length > 0 && (
+                                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                                  <div className="section-label" style={{ margin: 0 }}>
+                                    Recent Dispatches ({dispatchLog.length})
                                   </div>
-                                );
-                              })}
+                                  {dispatchLog.slice(0, 12).map((entry) => (
+                                    <div key={entry.id} className="item-box co-card">
+                                      <div className="queue-card-head">
+                                        <strong style={{ fontSize: 13 }}>{entry.company}</strong>
+                                        <span className="queue-channel-pill">{entry.channel}</span>
+                                      </div>
+                                      <div className="muted" style={{ fontSize: 12 }}>
+                                        {entry.role}
+                                      </div>
+                                      <div className="muted" style={{ fontSize: 11 }}>
+                                        {entry.timestamp}
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>

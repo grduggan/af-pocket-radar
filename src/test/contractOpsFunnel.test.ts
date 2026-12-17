@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
   cleanFunnelText,
+  computeContractOpsStatusStrip,
   filterFunnelLeadsByStage,
   FUNNEL_STAGES,
   getFunnelStageCount,
+  partitionContractOpsCards,
+  resolveDealBadgeTone,
   resolveLeadHref,
 } from "../shared/contractOpsFunnel";
-import type { ContractOpsFunnel, ContractOpsFunnelLead } from "../shared/types";
+import { statusForChoice } from "../shared/outbox";
+import type { ContractOpsFunnel, ContractOpsFunnelLead, PasteCard } from "../shared/types";
 
 const SAMPLE_LEADS: ContractOpsFunnelLead[] = [
   {
@@ -133,5 +137,64 @@ describe("Contract-Ops Funnel Helpers", () => {
     expect(resolveLeadHref(SAMPLE_LEADS[2])).toBeNull();
     expect(resolveLeadHref(SAMPLE_LEADS[3])).toBe("http://delta.example/role");
     expect(cleanFunnelText("**Founding `Engineer`**")).toBe("Founding Engineer");
+  });
+
+  it("partitions DEAL_REPLY vs PORTAL_ASSIST cards and filters terminal statuses", () => {
+    const cards: PasteCard[] = [
+      {
+        id: "d1",
+        card_type: "DEAL_REPLY",
+        title: "Apex Systems",
+        company: "Apex Systems",
+        role: "Architect",
+        url: "https://example.com/1",
+        paste_pitch: "Pitch",
+        guided_reply: "Guided reply",
+        deal_value: "$240-$280/hr",
+        next_action: "Confirm call",
+        imap_ref: "ref-1",
+        status: "HOT",
+      },
+      {
+        id: "d2",
+        card_type: "DEAL_REPLY",
+        title: "Done Deal",
+        company: "Done Co",
+        role: "Architect",
+        url: "",
+        paste_pitch: "",
+        status: "sent",
+      },
+      {
+        id: "p1",
+        card_type: "PORTAL_ASSIST",
+        title: "Orbital Compute",
+        company: "Orbital",
+        role: "Staff AI",
+        url: "https://example.com/2",
+        paste_pitch: "Portal pitch",
+        status: "pending",
+      },
+    ];
+    const { dealReplies, portalAssists } = partitionContractOpsCards(cards);
+    expect(dealReplies.map((c) => c.id)).toEqual(["d1"]);
+    expect(portalAssists.map((c) => c.id)).toEqual(["p1"]);
+    expect(resolveDealBadgeTone("HOT")).toBe("hot");
+    expect(resolveDealBadgeTone("WARM")).toBe("warm");
+    expect(statusForChoice("Mark Sent")).toBe("sent");
+    expect(statusForChoice("Mark Done")).toBe("done");
+
+    const strip = computeContractOpsStatusStrip(
+      SAMPLE_FUNNEL,
+      { queue_file: "q.json", email_direct_count: 3, ats_count: 1, portal_assist_count: 1, ready_count: 4 },
+      dealReplies,
+      new Date("2026-12-17T18:00:00Z") // 10:00 PST -> next wave 11:30 PST
+    );
+    expect(strip).toEqual({
+      sentToday: "7/25",
+      hotDeals: 1,
+      buffer: "4/15",
+      nextWave: "11:30 PST",
+    });
   });
 });

@@ -1,7 +1,9 @@
 import type {
+  ContractOpsDispatchWave,
   ContractOpsFunnel,
   ContractOpsFunnelLead,
   ContractOpsFunnelStage,
+  PasteCard,
 } from "./types";
 
 export interface FunnelStageMeta {
@@ -92,4 +94,70 @@ export function resolveLeadHref(lead: ContractOpsFunnelLead): string | null {
 export function cleanFunnelText(raw: string | undefined | null): string {
   if (!raw) return "";
   return raw.replace(/\*\*|`/g, "").trim();
+}
+
+const TERMINAL_CARD_STATUSES = new Set(["applied", "skipped", "sent", "done", "closed"]);
+
+export function isCardPending(card: Pick<PasteCard, "status">): boolean {
+  return !TERMINAL_CARD_STATUSES.has(String(card.status || "").trim().toLowerCase());
+}
+
+export function partitionContractOpsCards(cards: readonly PasteCard[] | undefined): {
+  dealReplies: PasteCard[];
+  portalAssists: PasteCard[];
+} {
+  const dealReplies: PasteCard[] = [];
+  const portalAssists: PasteCard[] = [];
+  for (const card of cards ?? []) {
+    if (!isCardPending(card)) continue;
+    const type = String(card.card_type || "PORTAL_ASSIST").trim().toUpperCase();
+    if (type === "DEAL_REPLY") {
+      dealReplies.push(card);
+    } else {
+      portalAssists.push(card);
+    }
+  }
+  return { dealReplies, portalAssists };
+}
+
+export function resolveDealBadgeTone(status?: string): "hot" | "warm" | "neutral" {
+  const norm = String(status || "").trim().toUpperCase();
+  if (norm === "HOT" || norm.includes("HOT")) return "hot";
+  if (norm === "WARM" || norm.includes("WARM")) return "warm";
+  return "neutral";
+}
+
+export interface ContractOpsStatusStrip {
+  sentToday: string;
+  hotDeals: number;
+  buffer: string;
+  nextWave: string;
+}
+
+export function computeContractOpsStatusStrip(
+  funnel: ContractOpsFunnel | undefined,
+  wave: ContractOpsDispatchWave | undefined,
+  dealReplies: readonly PasteCard[],
+  now: Date = new Date()
+): ContractOpsStatusStrip {
+  const capUsed = funnel?.summary?.daily_cap_used ?? 0;
+  const capLimit = funnel?.summary?.daily_cap_limit ?? 25;
+  const bufferReady = wave?.ready_count ?? 0;
+
+  // Next scheduled wave window (08:30, 11:30, 14:30, 17:30 PST)
+  const pstMinutes = ((now.getUTCHours() - 8 + 24) % 24) * 60 + now.getUTCMinutes();
+  const windows = [
+    { mins: 8 * 60 + 30, label: "08:30" },
+    { mins: 11 * 60 + 30, label: "11:30" },
+    { mins: 14 * 60 + 30, label: "14:30" },
+    { mins: 17 * 60 + 30, label: "17:30" },
+  ];
+  const next = windows.find((w) => w.mins > pstMinutes) ?? windows[0];
+
+  return {
+    sentToday: `${capUsed}/${capLimit}`,
+    hotDeals: dealReplies.length,
+    buffer: `${Math.min(bufferReady, 15)}/15`,
+    nextWave: `${next.label} PST`,
+  };
 }

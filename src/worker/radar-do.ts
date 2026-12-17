@@ -692,18 +692,24 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       const queues = this.loadQueuesMap();
       const factoryItems = queues[slug] ?? [];
       let item = factoryItems.find((it) => it.id === id);
-      if (!item && slug === "contract-ops" && choice === "Mark Applied") {
+      let matchedPasteCard = false;
+      if (
+        !item &&
+        slug === "contract-ops" &&
+        (choice === "Mark Applied" || choice === "Mark Sent" || choice === "Mark Done")
+      ) {
         const snap = this.loadSnapshot();
         const coFac = snap.factories.find((f) => f.slug === "contract-ops");
         const pasteCard = coFac?.paste_cards?.find((c) => c.id === id);
         if (pasteCard) {
+          matchedPasteCard = true;
           item = {
             id: pasteCard.id,
             factory: "contract-ops",
             target: pasteCard.title,
-            channel: "portal",
+            channel: pasteCard.card_type === "DEAL_REPLY" ? "deal_reply" : "portal",
             apply_url: pasteCard.url,
-            clipboard_text: pasteCard.paste_pitch,
+            clipboard_text: pasteCard.guided_reply || pasteCard.paste_pitch,
             status: pasteCard.status || "pending",
           };
         }
@@ -740,6 +746,19 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
           outcome.nextStatus,
           now
         );
+        if (matchedPasteCard) {
+          const snap = this.loadSnapshot();
+          const coFac = snap.factories.find((f) => f.slug === "contract-ops");
+          const card = coFac?.paste_cards?.find((c) => c.id === id);
+          if (card) {
+            card.status = outcome.nextStatus;
+            this.sql.exec(
+              `INSERT OR REPLACE INTO kv_store (key, value, updated_at) VALUES ('snapshot', ?, ?)`,
+              JSON.stringify(snap),
+              now
+            );
+          }
+        }
       }
 
       const updatedQueues = this.loadQueuesMap();
