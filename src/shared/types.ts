@@ -23,10 +23,89 @@ export interface NewsStory {
   updated_at?: string;
 }
 
+export interface PasteCard {
+  id: string;
+  title: string;
+  company: string;
+  role: string;
+  url: string;
+  score?: number | null;
+  human_canary?: string | null;
+  assist_reason?: string;
+  paste_pitch: string;
+  resume_pdf?: string;
+  status: string;
+}
+
+export interface DispatchLogEntry {
+  id: string;
+  company: string;
+  role: string;
+  channel: "EMAIL" | "ATS" | "PORTAL" | string;
+  timestamp: string;
+  status: string;
+}
+
+export interface ContractOpsDispatchWave {
+  queue_file: string;
+  email_direct_count: number;
+  ats_count: number;
+  portal_assist_count: number;
+  ready_count: number;
+}
+
+export type ContractOpsFunnelStage =
+  | "scraped"
+  | "qualified"
+  | "emailed"
+  | "auto_posted"
+  | "manual_assist"
+  | "followups"
+  | "hot_replies";
+
+export interface ContractOpsFunnelSummary {
+  scraped_total: number;
+  qualified_75_plus: number;
+  quarantined_low_score?: number;
+  acted_on_total?: number;
+  emailed_count: number;
+  auto_posted_ats_count: number;
+  portal_assist_pending: number;
+  followups_sent: number;
+  followups_queued?: number;
+  replies_hot: number;
+  replies_warm?: number;
+  daily_cap_used: number;
+  daily_cap_limit: number;
+}
+
+export interface ContractOpsFunnelLead {
+  id: string;
+  company: string;
+  role: string;
+  score: number | null;
+  channel: string;
+  route: string;
+  status: string;
+  submitted_at?: string | null;
+  last_followup_at?: string | null;
+  reply_status?: string;
+  url?: string;
+}
+
+export interface ContractOpsFunnel {
+  schema_version: string;
+  generated_at: string;
+  min_dispatch_score?: number;
+  summary: ContractOpsFunnelSummary;
+  leads: ContractOpsFunnelLead[];
+}
+
 export interface FactoryTile {
   slug: string;
   campus: CampusType;
   badge?: string;
+  icon?: string;
   accent?: string;
   status_orb?: "🔴" | "🟡" | "🟢" | string;
   domain: string;
@@ -38,6 +117,9 @@ export interface FactoryTile {
   level: TileLevel;
   blockers: FactoryBlocker[];
   news: NewsStory[];
+  paste_cards?: PasteCard[];
+  dispatch_log?: DispatchLogEntry[];
+  dispatch_wave?: ContractOpsDispatchWave;
 }
 
 export interface BulletinItem {
@@ -93,6 +175,27 @@ export interface QueueActionSyncRecord {
   synced: boolean;
 }
 
+export interface LastRunRecord {
+  timestamp: string;
+  relative_ts?: string;
+  workspace: string;
+  objective: string;
+  status: "PASS" | "FAIL" | string;
+  tests_passed?: string;
+  report_path?: string;
+  report_name?: string;
+  summary_lines?: string[];
+}
+
+export interface QueuedPrompt {
+  id: string;
+  workspace: string;
+  prompt: string;
+  source: string;
+  status: "queued" | "staged" | string;
+  created_at: string;
+}
+
 export interface PocketSnapshot {
   schema_version: string;
   generated_at: string;
@@ -110,6 +213,8 @@ export interface PocketSnapshot {
   calendar: CalendarEntry[];
   completed: CompletedEntry[];
   queues?: Record<string, OutboxQueueItem[]>;
+  last_run?: LastRunRecord;
+  contract_ops_funnel?: ContractOpsFunnel;
 }
 
 export interface DecisionRecord {
@@ -142,7 +247,8 @@ export type TriggerCommand =
   | "run_rounds"
   | "check_email"
   | "scan_contract_ops"
-  | "run_factory_round";
+  | "run_factory_round"
+  | "contract_ops_dispatch_live";
 
 export type TriggerStatus = "queued" | "running" | "completed";
 
@@ -164,4 +270,6 @@ export interface PocketRadarState {
   last_seen_at?: Record<string, string>;
   queues?: Record<string, OutboxQueueItem[]>;
   triggers?: RemoteTrigger[];
+  queued_prompts?: QueuedPrompt[];
+  factory_order?: string[];
 }

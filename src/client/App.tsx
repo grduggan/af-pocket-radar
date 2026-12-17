@@ -1,18 +1,31 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  applyFactoryOrder,
+  cleanDisplayText,
   computeFactoryDeltaBadge,
-  factoryMonogram,
+  formatFactoryTitle,
+  resolveFactoryEmoji,
   resolveFactoryHealth,
   resolveSnapshotFreshness,
+  shouldActivateMouseDrag,
+  shouldCancelTouchHold,
+  TOUCH_DRAG_HOLD_MS,
 } from "../shared/factoryHealth";
-import { campusTheme, factoryBadge } from "../shared/factoryPalette";
+import { campusTheme } from "../shared/factoryPalette";
+import {
+  cleanFunnelText,
+  filterFunnelLeadsByStage,
+  FUNNEL_STAGES,
+  getFunnelStageCount,
+  resolveLeadHref,
+} from "../shared/contractOpsFunnel";
 import { resolveQueueChoices } from "../shared/outbox";
 import {
-  QUICK_RECON_ACTIONS,
   findActiveTrigger,
   triggerCommandLabel,
 } from "../shared/triggers";
 import type {
+  ContractOpsFunnelStage,
   FactoryTile,
   OutboxQueueItem,
   PocketRadarState,
@@ -20,7 +33,63 @@ import type {
   TriggerCommand,
 } from "../shared/types";
 
+const FACTORY_ORDER_STORAGE_KEY = "pocket-radar:factory-order:v1";
+
+function loadLocalFactoryOrder(): string[] {
+  try {
+    const raw = window.localStorage.getItem(FACTORY_ORDER_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalFactoryOrder(order: string[]): void {
+  try {
+    window.localStorage.setItem(FACTORY_ORDER_STORAGE_KEY, JSON.stringify(order));
+  } catch {
+    // Ignore storage quota / private mode errors
+  }
+}
+
+function RadarScreenIcon() {
+  return (
+    <svg
+      className="radar-header-icon"
+      width="20"
+      height="20"
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="9.5" stroke="currentColor" strokeWidth="1.75" opacity="0.9" />
+      <circle cx="12" cy="12" r="5.5" stroke="currentColor" strokeWidth="1.25" opacity="0.45" />
+      <circle cx="12" cy="12" r="1.75" fill="currentColor" />
+      <path d="M12 12L18.2 6.8" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
+      <circle cx="16.2" cy="8.5" r="1.5" fill="#34d399" />
+    </svg>
+  );
+}
+
 type TabId = "board" | "radar" | "done";
+
+function isGoogleMapsUrl(url?: string): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+    return (
+      parsed.hostname === "maps.google.com" ||
+      parsed.hostname.endsWith(".maps.google.com")
+    );
+  } catch {
+    return false;
+  }
+}
 
 interface AuthStatus {
   authenticated: boolean;
@@ -33,6 +102,8 @@ export function App() {
   const [passcode, setPasscode] = useState("");
   const [showCode, setShowCode] = useState(false);
   const [authError, setAuthError] = useState("");
+  const [loggingIn, setLoggingIn] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
 
   const [state, setState] = useState<PocketRadarState | null>(null);
   const [queues, setQueues] = useState<Record<string, OutboxQueueItem[]>>({});
@@ -41,6 +112,8 @@ export function App() {
   const [tab, setTab] = useState<TabId>("board");
   const [focusedSlug, setFocusedSlug] = useState<string | null>(null);
   const [expandedNewsId, setExpandedNewsId] = useState<string | null>(null);
+  const [armedWaveDispatch, setArmedWaveDispatch] = useState(false);
+  const [funnelStage, setFunnelStage] = useState<ContractOpsFunnelStage | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
   const [chatText, setChatText] = useState("");
@@ -48,6 +121,20 @@ export function App() {
   const [remDue, setRemDue] = useState("In 30 min");
   const [doneText, setDoneText] = useState("");
   const [statusBanner, setStatusBanner] = useState("");
+  const [promptDrawerOpen, setPromptDrawerOpen] = useState(false);
+  const [promptWorkspace, setPromptWorkspace] = useState("core");
+  const [promptBody, setPromptBody] = useState("");
+  const [customOrder, setCustomOrder] = useState<string[]>(() => loadLocalFactoryOrder());
+  const [dragSlug, setDragSlug] = useState<string | null>(null);
+  const [dragOverSlug, setDragOverSlug] = useState<string | null>(null);
+  const dragMetaRef = useRef<{
+    slug: string;
+    startX: number;
+    startY: number;
+    dragging: boolean;
+  } | null>(null);
+  const suppressClickSlugRef = useRef<string | null>(null);
+  const latestOrderRef = useRef<string[]>(customOrder);
 
   const loadQueues = useCallback(async (slugs: string[]) => {
     if (slugs.length === 0) return;
@@ -96,6 +183,13 @@ export function App() {
     if (Array.isArray(data.triggers)) {
       setTriggers(data.triggers);
     }
+    if (Array.isArray(data.factory_order) && data.factory_order.length > 0) {
+      setCustomOrder((prev) => {
+        if (prev.length > 0) return prev;
+        saveLocalFactoryOrder(data.factory_order!);
+        return data.factory_order!;
+      });
+    }
     void loadQueues((data.snapshot.factories ?? []).map((f) => f.slug));
     void loadTriggers();
   }, [loadQueues, loadTriggers]);
@@ -113,22 +207,54 @@ export function App() {
     void checkAuth();
   }, [checkAuth]);
 
+  const bannerTimerRef = useRef<number | null>(null);
+  const showBanner = useCallback((msg: string) => {
+    setStatusBanner(msg);
+    if (bannerTimerRef.current !== null) {
+      window.clearTimeout(bannerTimerRef.current);
+    }
+    bannerTimerRef.current = window.setTimeout(() => {
+      setStatusBanner("");
+      bannerTimerRef.current = null;
+    }, 2800);
+  }, []);
+
+  const handleRefresh = useCallback(async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await loadState();
+    } catch {
+      showBanner("Failed to refresh board");
+    } finally {
+      setRefreshing(false);
+    }
+  }, [loadState, refreshing, showBanner]);
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loggingIn) return;
     setAuthError("");
-    const res = await fetch("/api/auth/login", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      credentials: "same-origin",
-      body: JSON.stringify({ passcode }),
-    });
-    if (!res.ok) {
-      const err = (await res.json().catch(() => ({}))) as { error?: string };
-      setAuthError(err.error || "Sign-in failed.");
-      return;
+    setLoggingIn(true);
+    try {
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ passcode }),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setAuthError(err.error || "Sign-in failed.");
+        return;
+      }
+      setPasscode("");
+      await checkAuth();
+    } catch {
+      setAuthError("Network error while unlocking.");
+    } finally {
+      setLoggingIn(false);
     }
-    setPasscode("");
-    await checkAuth();
   };
 
   const handleDecision = async (
@@ -204,9 +330,32 @@ export function App() {
     }
   };
 
+  const handleCopyText = async (text: string, target: string) => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      setStatusBanner(`Copied: ${target}`);
+    } catch {
+      setStatusBanner("Copy failed");
+    }
+    window.setTimeout(() => setStatusBanner(""), 2600);
+  };
+
   const handleOpenFactory = async (slug: string) => {
     setFocusedSlug(slug);
     setExpandedNewsId(null);
+    setArmedWaveDispatch(false);
     const optimisticNow = new Date().toISOString();
     setLastSeenMap((prev) => ({ ...prev, [slug]: optimisticNow }));
     try {
@@ -272,9 +421,43 @@ export function App() {
     }
   };
 
+  const handleQueuePrompt = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!promptBody.trim()) return;
+    setBusyId("prompt-queue");
+    try {
+      const res = await fetch("/api/prompts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({
+          workspace: promptWorkspace,
+          prompt: promptBody.trim(),
+          source: "pocket-radar",
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        state?: PocketRadarState;
+      };
+      if (res.ok && data.ok) {
+        if (data.state) setState(data.state);
+        setPromptBody("");
+        setPromptDrawerOpen(false);
+        setStatusBanner(`Prompt queued -> ${promptWorkspace}`);
+      } else {
+        setStatusBanner(data.error || "Failed to queue prompt");
+      }
+      window.setTimeout(() => setStatusBanner(""), 2800);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleSendChat = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!chatText.trim()) return;
+    if (!chatText.trim() || busyId === "chat") return;
     setBusyId("chat");
     try {
       const res = await fetch("/api/messages", {
@@ -283,11 +466,16 @@ export function App() {
         credentials: "same-origin",
         body: JSON.stringify({ body: chatText.trim() }),
       });
-      if (res.ok) {
-        const data = (await res.json()) as { state: PocketRadarState };
-        setState(data.state);
-        setChatText("");
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        showBanner(err.error || "Failed to send message");
+        return;
       }
+      const data = (await res.json()) as { state: PocketRadarState };
+      setState(data.state);
+      setChatText("");
+    } catch {
+      showBanner("Network error sending message");
     } finally {
       setBusyId(null);
     }
@@ -295,61 +483,202 @@ export function App() {
 
   const handleAddReminder = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!remText.trim()) return;
-    const res = await fetch("/api/reminders", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      credentials: "same-origin",
-      body: JSON.stringify({ text: remText.trim(), due_at: remDue.trim() || "Soon" }),
-    });
-    if (res.ok) {
+    if (!remText.trim() || busyId === "reminder-add") return;
+    setBusyId("reminder-add");
+    try {
+      const res = await fetch("/api/reminders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ text: remText.trim(), due_at: remDue.trim() || "Soon" }),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        showBanner(err.error || "Failed to add reminder");
+        return;
+      }
       const data = (await res.json()) as { state: PocketRadarState };
       setState(data.state);
       setRemText("");
+    } catch {
+      showBanner("Network error adding reminder");
+    } finally {
+      setBusyId(null);
     }
   };
 
   const handleCompleteReminder = async (id: string) => {
-    const res = await fetch(`/api/reminders/${encodeURIComponent(id)}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      credentials: "same-origin",
-      body: JSON.stringify({ status: "done" }),
-    });
-    if (res.ok) {
+    const lockKey = `reminder:${id}`;
+    if (busyId === lockKey) return;
+    setBusyId(lockKey);
+    try {
+      const res = await fetch(`/api/reminders/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ status: "done" }),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        showBanner(err.error || "Failed to complete reminder");
+        return;
+      }
       const data = (await res.json()) as { state: PocketRadarState };
       setState(data.state);
+    } catch {
+      showBanner("Network error completing reminder");
+    } finally {
+      setBusyId(null);
     }
   };
 
   const handleLogWin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!doneText.trim()) return;
-    const res = await fetch("/api/completed", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      credentials: "same-origin",
-      body: JSON.stringify({ title: doneText.trim(), area: "Home", done_by: "ME" }),
-    });
-    if (res.ok) {
+    if (!doneText.trim() || busyId === "win-add") return;
+    setBusyId("win-add");
+    try {
+      const res = await fetch("/api/completed", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ title: doneText.trim(), area: "Home", done_by: "ME" }),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        showBanner(err.error || "Failed to log win");
+        return;
+      }
       const data = (await res.json()) as { state: PocketRadarState };
       setState(data.state);
       setDoneText("");
+    } catch {
+      showBanner("Network error logging win");
+    } finally {
+      setBusyId(null);
     }
   };
 
   const allFactories = useMemo(() => state?.snapshot.factories ?? [], [state]);
-  const homeFactories = useMemo(
-    () => allFactories.filter((f) => f.campus === "home"),
-    [allFactories]
+  const orderedFactories = useMemo(
+    () => applyFactoryOrder(allFactories, customOrder),
+    [allFactories, customOrder]
   );
-  const entFactories = useMemo(
-    () => allFactories.filter((f) => f.campus !== "home"),
-    [allFactories]
-  );
+  latestOrderRef.current = orderedFactories.map((f) => f.slug);
   const selectedFactory: FactoryTile | undefined = useMemo(
     () => (focusedSlug ? allFactories.find((f) => f.slug === focusedSlug) : undefined),
     [allFactories, focusedSlug]
+  );
+
+  const persistFactoryOrder = useCallback((order: string[]) => {
+    saveLocalFactoryOrder(order);
+    void fetch("/api/factories/order", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ order }),
+    }).catch(() => {
+      // LocalStorage already persisted; Worker sync is best-effort
+    });
+  }, []);
+
+  const handleTilePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLButtonElement>, slug: string) => {
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      const isTouch = e.pointerType === "touch";
+      let holdTimer: number | null = null;
+      let holdCancelled = false;
+
+      dragMetaRef.current = {
+        slug,
+        startX: e.clientX,
+        startY: e.clientY,
+        dragging: false,
+      };
+
+      const clearHoldTimer = () => {
+        if (holdTimer !== null) {
+          window.clearTimeout(holdTimer);
+          holdTimer = null;
+        }
+      };
+
+      if (isTouch) {
+        holdTimer = window.setTimeout(() => {
+          holdTimer = null;
+          const meta = dragMetaRef.current;
+          if (!meta || holdCancelled || meta.slug !== slug) return;
+          meta.dragging = true;
+          setDragSlug(meta.slug);
+          suppressClickSlugRef.current = meta.slug;
+        }, TOUCH_DRAG_HOLD_MS);
+      }
+
+      const onPointerMove = (moveEvt: PointerEvent) => {
+        const meta = dragMetaRef.current;
+        if (!meta) return;
+        const dx = moveEvt.clientX - meta.startX;
+        const dy = moveEvt.clientY - meta.startY;
+        if (!meta.dragging) {
+          if (isTouch) {
+            if (shouldCancelTouchHold(dx, dy)) {
+              holdCancelled = true;
+              clearHoldTimer();
+            }
+            return;
+          }
+          if (shouldActivateMouseDrag(dx, dy)) {
+            meta.dragging = true;
+            setDragSlug(meta.slug);
+            suppressClickSlugRef.current = meta.slug;
+          } else {
+            return;
+          }
+        }
+        moveEvt.preventDefault();
+        const el = document
+          .elementFromPoint(moveEvt.clientX, moveEvt.clientY)
+          ?.closest("[data-factory-slug]") as HTMLElement | null;
+        const targetSlug = el?.dataset.factorySlug;
+        if (targetSlug && targetSlug !== meta.slug) {
+          setDragOverSlug(targetSlug);
+          const current = [...latestOrderRef.current];
+          const fromIdx = current.indexOf(meta.slug);
+          const toIdx = current.indexOf(targetSlug);
+          if (fromIdx !== -1 && toIdx !== -1 && fromIdx !== toIdx) {
+            current.splice(fromIdx, 1);
+            current.splice(toIdx, 0, meta.slug);
+            latestOrderRef.current = current;
+            setCustomOrder(current);
+          }
+        } else {
+          setDragOverSlug(null);
+        }
+      };
+
+      const onPointerEnd = () => {
+        clearHoldTimer();
+        window.removeEventListener("pointermove", onPointerMove);
+        window.removeEventListener("pointerup", onPointerEnd);
+        window.removeEventListener("pointercancel", onPointerEnd);
+        const meta = dragMetaRef.current;
+        dragMetaRef.current = null;
+        setDragSlug(null);
+        setDragOverSlug(null);
+        if (meta?.dragging) {
+          persistFactoryOrder(latestOrderRef.current);
+          window.setTimeout(() => {
+            if (suppressClickSlugRef.current === meta.slug) {
+              suppressClickSlugRef.current = null;
+            }
+          }, 80);
+        }
+      };
+
+      window.addEventListener("pointermove", onPointerMove, { passive: false });
+      window.addEventListener("pointerup", onPointerEnd);
+      window.addEventListener("pointercancel", onPointerEnd);
+    },
+    [persistFactoryOrder]
   );
 
   if (!auth) {
@@ -365,12 +694,11 @@ export function App() {
   if (!auth.authenticated) {
     return (
       <div className="app-shell">
-        <header className="topbar">
+        <header className="topbar topbar-centered">
           <div className="brand">
-            <span className="pulse-dot" />
+            <RadarScreenIcon />
             <span>Pocket Radar</span>
           </div>
-          <span className="muted">Locked</span>
         </header>
         <main className="main-content">
           <div className="card">
@@ -382,18 +710,35 @@ export function App() {
             </div>
             {auth.mode !== "unconfigured-closed" && (
               <form onSubmit={handleLogin} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <input
-                  className="input-field"
-                  type={showCode ? "text" : "password"}
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  placeholder="Pilot passcode"
-                  value={passcode}
-                  onChange={(e) => setPasscode(e.target.value)}
-                />
+                <div className="passcode-input-wrap">
+                  <input
+                    className="input-field"
+                    type={showCode ? "text" : "password"}
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    placeholder="Pilot passcode"
+                    value={passcode}
+                    onChange={(e) => setPasscode(e.target.value)}
+                  />
+                  {passcode.length > 0 && (
+                    <button
+                      type="button"
+                      className="clear-passcode-btn"
+                      aria-label="Clear passcode"
+                      onClick={() => setPasscode("")}
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
                 <div style={{ display: "flex", gap: 8 }}>
-                  <button type="submit" className="primary-btn" style={{ flex: 1 }}>
-                    Unlock Radar
+                  <button
+                    type="submit"
+                    className="primary-btn"
+                    style={{ flex: 1 }}
+                    disabled={loggingIn}
+                  >
+                    {loggingIn ? "Unlocking…" : "Unlock Radar"}
                   </button>
                   <button
                     type="button"
@@ -413,10 +758,9 @@ export function App() {
   }
 
   const decisions = state?.decisions ?? {};
+  const freshness = resolveSnapshotFreshness(state?.snapshot.generated_at);
   const remainingBlockers = (f: FactoryTile) =>
     f.blockers.filter((b) => !decisions[b.id]).length;
-
-  const pendingDecisionCount = Object.values(decisions).filter((d) => !d.synced).length;
 
   const renderFactoryTile = (f: FactoryTile) => {
     const factoryQueue = queues[f.slug] ?? [];
@@ -430,9 +774,12 @@ export function App() {
       queueItems: factoryQueue,
     });
     const theme = campusTheme(f.campus);
-    const badge = factoryBadge(f);
-    const monogram = factoryMonogram(f.slug);
+    const badge = resolveFactoryEmoji(f.slug, f.icon ?? f.badge);
+    const title = formatFactoryTitle(f.slug);
     const isSelected = selectedFactory?.slug === f.slug;
+    const isDragging = dragSlug === f.slug;
+    const isDragOver = dragOverSlug === f.slug;
+    const showUnreadBadge = deltaCount > 0 && health.health !== "green";
 
     return (
       <button
@@ -443,7 +790,7 @@ export function App() {
         data-health={health.health}
         className={`iphone-tile factory-tile campus-${f.campus} health-${health.health} ${
           isSelected ? "active" : ""
-        }`}
+        } ${isDragging ? "is-dragging" : ""} ${isDragOver ? "is-drag-over" : ""}`}
         style={
           {
             "--tile-surface": theme.surface,
@@ -452,10 +799,17 @@ export function App() {
             "--tile-highlight": theme.highlight,
           } as React.CSSProperties
         }
-        onClick={() => void handleOpenFactory(f.slug)}
+        onPointerDown={(e) => handleTilePointerDown(e, f.slug)}
+        onClick={() => {
+          if (suppressClickSlugRef.current === f.slug) {
+            suppressClickSlugRef.current = null;
+            return;
+          }
+          void handleOpenFactory(f.slug);
+        }}
       >
         <div className="iphone-app-icon">
-          {deltaCount > 0 && (
+          {showUnreadBadge && (
             <span
               className="ios-badge"
               data-testid={`delta-badge-${f.slug}`}
@@ -467,91 +821,24 @@ export function App() {
           <span className="iphone-emoji" aria-hidden="true">
             {badge}
           </span>
-          <span className="iphone-monogram">{monogram}</span>
-          <span
-            className={`iphone-status-dot health-${health.health}`}
-            title={`Health: ${health.label}`}
-            aria-label={`Health: ${health.label}`}
-          />
         </div>
-        <div className="iphone-tile-name">{f.slug}</div>
-        <div className={`iphone-tile-sub tone-${health.tone}`}>
-          <span aria-hidden="true">{health.orb}</span>
-          <span>{health.label}</span>
-        </div>
+        <div className="iphone-tile-name">{title}</div>
       </button>
     );
   };
 
   return (
     <div className="app-shell">
-      <header className="topbar">
+      <header className="topbar topbar-centered">
         <div className="brand">
-          <span className="pulse-dot" />
+          <RadarScreenIcon />
           <span>Pocket Radar</span>
-        </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          {statusBanner ? (
-            <span className="ok-tag">{statusBanner}</span>
-          ) : (
-            <span className="muted">
-              {pendingDecisionCount > 0 ? `${pendingDecisionCount} queued` : "Steady"}
-            </span>
-          )}
-          <button type="button" className="ghost-btn" onClick={() => void loadState()}>
-            Refresh
-          </button>
         </div>
       </header>
 
       <main className="main-content">
         {tab === "board" && (
           <>
-            {!selectedFactory && state && (
-              <section className="quick-recon-bar" aria-label="Quick Recon">
-                <div className="quick-recon-head">
-                  <span className="section-label" style={{ margin: 0 }}>
-                    Quick Recon
-                  </span>
-                  {(() => {
-                    const freshness = resolveSnapshotFreshness(state.snapshot.generated_at);
-                    return (
-                      <span
-                        className={`freshness-pill ${freshness.stale ? "is-stale" : ""}`}
-                        data-testid="snapshot-freshness"
-                      >
-                        {freshness.label}
-                      </span>
-                    );
-                  })()}
-                </div>
-                <div className="quick-recon-actions">
-                  {QUICK_RECON_ACTIONS.map((action) => {
-                    const active = findActiveTrigger(triggers, action.command);
-                    const isBusy = busyId === `trigger:${action.command}`;
-                    return (
-                      <button
-                        key={action.command}
-                        type="button"
-                        data-testid={`trigger-${action.command}`}
-                        disabled={isBusy || Boolean(active)}
-                        className={`recon-btn ${active ? `is-${active.status}` : ""}`}
-                        onClick={() => void handleTrigger(action.command)}
-                      >
-                        {active && <span className="recon-dot" aria-hidden="true" />}
-                        <span>{action.label}</span>
-                        {active && (
-                          <span className="recon-state">
-                            {active.status === "running" ? "Running" : "Queued"}
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              </section>
-            )}
-
             {!state || (state.snapshot.factories ?? []).length === 0 ? (
               <div className="card">
                 <div style={{ fontWeight: 700 }}>Waiting for First Home Vault Sync</div>
@@ -561,42 +848,47 @@ export function App() {
                 </div>
               </div>
             ) : !selectedFactory ? (
-              <>
-                {homeFactories.length > 0 && (
-                  <section>
-                    <div className="campus-head">
-                      <h2 className="section-label" style={{ margin: 0 }}>
-                        Home Campus
-                      </h2>
-                      <span className="campus-legend">🔴 Blocker · 🟡 Active · 🟢 Idle</span>
-                    </div>
-                    <div className="iphone-grid">
-                      {homeFactories.map(renderFactoryTile)}
-                    </div>
-                  </section>
-                )}
-
-                {entFactories.length > 0 && (
-                  <section>
-                    <div className="campus-head">
-                      <h2 className="section-label" style={{ margin: 0 }}>
-                        Enterprise Campus
-                      </h2>
-                      {homeFactories.length === 0 && (
-                        <span className="campus-legend">🔴 Blocker · 🟡 Active · 🟢 Idle</span>
-                      )}
-                    </div>
-                    <div className="iphone-grid">
-                      {entFactories.map(renderFactoryTile)}
-                    </div>
-                  </section>
-                )}
-              </>
+              <div className="home-board-wrap">
+                <div className="board-sync-bar" data-testid="board-sync-bar">
+                  <span
+                    className={`freshness-pill ${freshness.stale ? "is-stale" : ""}`}
+                    data-testid="board-freshness-pill"
+                  >
+                    {freshness.label}
+                  </span>
+                  <button
+                    type="button"
+                    className={`refresh-icon-btn ${refreshing ? "is-spinning" : ""}`}
+                    data-testid="board-refresh-btn"
+                    aria-label="Refresh board"
+                    disabled={refreshing}
+                    onClick={() => void handleRefresh()}
+                  >
+                    ↻
+                  </button>
+                </div>
+                <div className="iphone-grid" data-testid="unified-factory-grid">
+                  {orderedFactories.map(renderFactoryTile)}
+                </div>
+                <div className="home-status-legend" data-testid="home-status-legend">
+                  <span className="legend-item">
+                    <span className="legend-swatch is-red" aria-hidden="true" />
+                    <span>Red = Blocker</span>
+                  </span>
+                  <span className="legend-item">
+                    <span className="legend-swatch is-yellow" aria-hidden="true" />
+                    <span>Yellow = Active</span>
+                  </span>
+                </div>
+              </div>
             ) : (
               <>
                 {(() => {
                   const selTheme = campusTheme(selectedFactory.campus);
-                  const selBadge = factoryBadge(selectedFactory);
+                  const selBadge = resolveFactoryEmoji(
+                    selectedFactory.slug,
+                    selectedFactory.icon ?? selectedFactory.badge
+                  );
                   const factoryQueue = queues[selectedFactory.slug] ?? [];
                   const selHealth = resolveFactoryHealth(selectedFactory, {
                     decisions,
@@ -664,9 +956,11 @@ export function App() {
                       <div style={{ minWidth: 0 }}>
                         <div className="detail-title">
                           <span aria-hidden="true">{selBadge}</span>
-                          <span>{selectedFactory.slug}</span>
+                          <span>{formatFactoryTitle(selectedFactory.slug)}</span>
                         </div>
-                        <div className="muted">{selectedFactory.status}</div>
+                        {selectedFactory.slug !== "contract-ops" && (
+                          <div className="muted">{selectedFactory.status}</div>
+                        )}
                       </div>
                       <div className="detail-pills">
                         <span className={`status-pill tone-${selHealth.tone}`}>
@@ -677,7 +971,223 @@ export function App() {
                       </div>
                     </div>
 
-                    {selectedFactory.dirty_files > 0 && (
+                    {(selectedFactory.slug === "app-foundry" ||
+                      selectedFactory.slug === "core" ||
+                      selectedFactory.slug === "home" ||
+                      selectedFactory.slug === "contract-ops") && (
+                      <div className="detail-recon-actions" data-testid="factory-relocated-actions">
+                        {(selectedFactory.slug === "app-foundry" ||
+                          selectedFactory.slug === "core") && (
+                          <>
+                            {(() => {
+                              const active = findActiveTrigger(triggers, "run_rounds");
+                              const isBusy = busyId === "trigger:run_rounds";
+                              return (
+                                <button
+                                  type="button"
+                                  data-testid="trigger-run_rounds"
+                                  disabled={isBusy || Boolean(active)}
+                                  className={`recon-btn recon-btn-compact ${
+                                    active ? `is-${active.status}` : ""
+                                  }`}
+                                  onClick={() => void handleTrigger("run_rounds")}
+                                >
+                                  {active && <span className="recon-dot" aria-hidden="true" />}
+                                  <span>
+                                    {active
+                                      ? active.status === "running"
+                                        ? "Rounds Running…"
+                                        : "Rounds Queued…"
+                                      : "Run Rounds"}
+                                  </span>
+                                </button>
+                              );
+                            })()}
+                            <button
+                              type="button"
+                              data-testid="open-queue-prompt"
+                              className={`recon-btn recon-btn-compact ${
+                                promptDrawerOpen ? "is-running" : ""
+                              }`}
+                              onClick={() => setPromptDrawerOpen((prev) => !prev)}
+                            >
+                              <span>Queue Prompt</span>
+                            </button>
+                          </>
+                        )}
+                        {(selectedFactory.slug === "home" ||
+                          selectedFactory.slug === "contract-ops") && (
+                          <>
+                            {(
+                              [
+                                { command: "check_email", label: "Check Email" },
+                                { command: "scan_contract_ops", label: "Scan Leads" },
+                              ] as const
+                            ).map((act) => {
+                              const active = findActiveTrigger(triggers, act.command);
+                              const isBusy = busyId === `trigger:${act.command}`;
+                              return (
+                                <button
+                                  key={act.command}
+                                  type="button"
+                                  data-testid={`trigger-${act.command}`}
+                                  disabled={isBusy || Boolean(active)}
+                                  className={`recon-btn recon-btn-compact ${
+                                    active ? `is-${active.status}` : ""
+                                  }`}
+                                  onClick={() => void handleTrigger(act.command)}
+                                >
+                                  {active && <span className="recon-dot" aria-hidden="true" />}
+                                  <span>
+                                    {active
+                                      ? active.status === "running"
+                                        ? `${act.label}…`
+                                        : "Queued…"
+                                      : act.label}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </>
+                        )}
+                        <span className="muted bridge-status-note" data-testid="mac-bridge-status">
+                          Mac bridge: {freshness.label}
+                        </span>
+                      </div>
+                    )}
+
+                    {(selectedFactory.slug === "app-foundry" ||
+                      selectedFactory.slug === "core") &&
+                      promptDrawerOpen && (
+                        <form
+                          className="prompt-drawer"
+                          onSubmit={(e) => void handleQueuePrompt(e)}
+                        >
+                          <div className="prompt-drawer-head">
+                            <div>
+                              <span className="section-label" style={{ margin: 0 }}>
+                                Queue Next Prompt
+                              </span>
+                              <div className="muted" style={{ fontSize: 11 }}>
+                                intake/NEXT_PROMPT.md
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="ghost-btn"
+                              onClick={() => setPromptDrawerOpen(false)}
+                            >
+                              Close
+                            </button>
+                          </div>
+                          <div className="prompt-drawer-row">
+                            <label className="muted" htmlFor="prompt-workspace-select">
+                              Target
+                            </label>
+                            <select
+                              id="prompt-workspace-select"
+                              className="prompt-select"
+                              value={promptWorkspace}
+                              onChange={(e) => setPromptWorkspace(e.target.value)}
+                            >
+                              <option value="core">core (Root)</option>
+                              {(state.snapshot.factories ?? []).map((f) => (
+                                <option key={f.slug} value={f.slug}>
+                                  {f.slug}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <textarea
+                            className="prompt-textarea"
+                            rows={4}
+                            placeholder="Paste prompt from sounding board…"
+                            value={promptBody}
+                            onChange={(e) => setPromptBody(e.target.value)}
+                          />
+                          <div className="prompt-drawer-foot">
+                            <span className="muted" style={{ fontSize: 11 }}>
+                              Syncs to Mac on next 45s heartbeat
+                            </span>
+                            <button
+                              type="submit"
+                              className="pill-btn"
+                              disabled={busyId === "prompt-queue" || !promptBody.trim()}
+                            >
+                              {busyId === "prompt-queue" ? "Queuing…" : "Stage Prompt"}
+                            </button>
+                          </div>
+                          {(state.queued_prompts ?? []).length > 0 && (
+                            <div className="prompt-recent">
+                              {(state.queued_prompts ?? []).slice(0, 2).map((qp) => (
+                                <div key={qp.id} className="prompt-recent-item">
+                                  <span className={`prompt-status-pill is-${qp.status}`}>
+                                    {qp.status}
+                                  </span>
+                                  <span>{qp.workspace}</span>
+                                  <span
+                                    className="muted"
+                                    style={{
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {qp.prompt}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </form>
+                      )}
+
+                    {selectedFactory.slug === "app-foundry" && state?.snapshot.last_run && (
+                      <div className="item-box last-run-card" data-testid="last-agent-run">
+                        <div className="last-run-head">
+                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <span className="section-label" style={{ margin: 0 }}>
+                              Last Agent Run
+                            </span>
+                            <span
+                              className={`last-run-badge ${
+                                state.snapshot.last_run.status === "FAIL"
+                                  ? "is-fail"
+                                  : "is-pass"
+                              }`}
+                            >
+                              {state.snapshot.last_run.status}
+                            </span>
+                            <span className="muted" style={{ fontSize: 12 }}>
+                              {state.snapshot.last_run.workspace}
+                            </span>
+                          </div>
+                          <span className="muted" style={{ fontSize: 12 }}>
+                            {state.snapshot.last_run.relative_ts ||
+                              state.snapshot.last_run.timestamp}
+                          </span>
+                        </div>
+                        <div className="last-run-outcome">
+                          {state.snapshot.last_run.summary_lines?.[0] ||
+                            state.snapshot.last_run.objective ||
+                            "Run completed"}
+                        </div>
+                        <div className="last-run-meta muted">
+                          {state.snapshot.last_run.tests_passed
+                            ? `Tests: ${state.snapshot.last_run.tests_passed}`
+                            : ""}
+                          {state.snapshot.last_run.tests_passed &&
+                          state.snapshot.last_run.report_name
+                            ? " · "
+                            : ""}
+                          {state.snapshot.last_run.report_name
+                            ? `Report: ${state.snapshot.last_run.report_name}`
+                            : ""}
+                        </div>
+                      </div>
+                    )}
+
+                    {selectedFactory.dirty_files > 0 && selectedFactory.slug !== "contract-ops" && (
                       <div className="item-box git-dirty-box">
                         <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
                           <strong style={{ fontSize: 14 }}>Loose Git State</strong>
@@ -703,6 +1213,344 @@ export function App() {
                       </div>
                     )}
 
+                    {selectedFactory.slug === "contract-ops" && (() => {
+                      const wave = selectedFactory.dispatch_wave;
+                      const waveTrigger = findActiveTrigger(
+                        triggers,
+                        "contract_ops_dispatch_live",
+                        "contract-ops"
+                      );
+                      const isWaveBusy =
+                        busyId === "trigger:contract_ops_dispatch_live:contract-ops";
+                      const readyCount = wave?.ready_count ?? 0;
+                      const pendingPasteCards = (selectedFactory.paste_cards ?? []).filter(
+                        (c) => c.status !== "applied" && c.status !== "skipped"
+                      );
+                      const dispatchLog = selectedFactory.dispatch_log ?? [];
+                      const emailsSentCount = dispatchLog.filter(
+                        (e) => e.channel === "EMAIL"
+                      ).length;
+                      const repliesCount = dispatchLog.filter((e) =>
+                        /replied|reply|accepted|inbound|assessment/i.test(e.status)
+                      ).length;
+                      const funnel = state?.snapshot.contract_ops_funnel;
+                      const funnelLeads = funnel?.leads ?? [];
+                      const minScore = funnel?.min_dispatch_score ?? 75;
+                      const activeStageMeta = funnelStage
+                        ? FUNNEL_STAGES.find((s) => s.id === funnelStage)
+                        : undefined;
+                      const filteredFunnelLeads = funnelStage
+                        ? filterFunnelLeadsByStage(funnelLeads, funnelStage, minScore)
+                        : [];
+                      const capUsed = funnel?.summary?.daily_cap_used ?? 0;
+                      const capLimit = funnel?.summary?.daily_cap_limit ?? 25;
+                      return (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                          <div className="item-box queue-card" data-testid="contract-ops-funnel-card">
+                            <div className="queue-card-head">
+                              <strong style={{ fontSize: 14 }}>Contract-Ops Pipeline</strong>
+                              <span
+                                className="queue-channel-pill"
+                                data-testid="contract-ops-daily-cap"
+                              >
+                                Daily Cap {capUsed}/{capLimit}
+                              </span>
+                            </div>
+                            {funnel ? (
+                              <>
+                                <div className="funnel-stage-grid">
+                                  {FUNNEL_STAGES.map((stage) => {
+                                    const count = getFunnelStageCount(funnel, stage.id);
+                                    const isActive = funnelStage === stage.id;
+                                    return (
+                                      <button
+                                        key={stage.id}
+                                        type="button"
+                                        data-testid={`funnel-stage-${stage.id}`}
+                                        aria-pressed={isActive}
+                                        className={`funnel-stage-btn${isActive ? " is-active" : ""}`}
+                                        onClick={() =>
+                                          setFunnelStage((prev) =>
+                                            prev === stage.id ? null : stage.id
+                                          )
+                                        }
+                                      >
+                                        <span className="funnel-stage-count">{count}</span>
+                                        <span className="funnel-stage-label">{stage.label}</span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                                {funnelStage && activeStageMeta && (
+                                  <div
+                                    className="funnel-drawer"
+                                    data-testid="contract-ops-funnel-drawer"
+                                  >
+                                    <div className="funnel-drawer-head">
+                                      <strong style={{ fontSize: 13 }}>
+                                        {activeStageMeta.label} ({filteredFunnelLeads.length})
+                                      </strong>
+                                      <button
+                                        type="button"
+                                        className="ghost-btn"
+                                        data-testid="funnel-drawer-close"
+                                        onClick={() => setFunnelStage(null)}
+                                      >
+                                        Close
+                                      </button>
+                                    </div>
+                                    {filteredFunnelLeads.length === 0 ? (
+                                      <div className="muted" style={{ fontSize: 12 }}>
+                                        No leads in {activeStageMeta.label} yet.
+                                      </div>
+                                    ) : (
+                                      <div className="funnel-lead-list">
+                                        {filteredFunnelLeads.map((lead) => {
+                                          const href = resolveLeadHref(lead);
+                                          return (
+                                            <div
+                                              key={`${lead.id}-${lead.company}-${lead.role}`}
+                                              className="funnel-lead-row"
+                                              data-testid="funnel-lead-row"
+                                            >
+                                              <div className="queue-card-head">
+                                                <strong style={{ fontSize: 13 }}>
+                                                  {cleanFunnelText(lead.company) || "Unknown"}
+                                                </strong>
+                                                <div className="funnel-lead-badges">
+                                                  <span className="queue-channel-pill">
+                                                    {lead.score !== null && lead.score !== undefined
+                                                      ? `${Math.round(lead.score)}`
+                                                      : "—"}
+                                                  </span>
+                                                  <span className="prompt-status-pill">
+                                                    {lead.status || "QUEUED"}
+                                                  </span>
+                                                </div>
+                                              </div>
+                                              <div style={{ fontSize: 12 }}>
+                                                {cleanFunnelText(lead.role)}
+                                              </div>
+                                              <div className="muted" style={{ fontSize: 11 }}>
+                                                {cleanFunnelText(lead.channel)}
+                                              </div>
+                                              <div className="funnel-lead-foot">
+                                                <span className="muted" style={{ fontSize: 11 }}>
+                                                  {lead.submitted_at
+                                                    ? `Sent ${lead.submitted_at}`
+                                                    : "Queued"}
+                                                  {lead.last_followup_at
+                                                    ? ` · Follow-up ${lead.last_followup_at}`
+                                                    : ""}
+                                                </span>
+                                                {href && (
+                                                  <a
+                                                    href={href}
+                                                    target="_blank"
+                                                    rel="noopener noreferrer"
+                                                    className="funnel-ext-link"
+                                                  >
+                                                    Open ↗
+                                                  </a>
+                                                )}
+                                              </div>
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </>
+                            ) : (
+                              <div className="muted" style={{ fontSize: 12 }}>
+                                Funnel telemetry pending next pocket_sync heartbeat.
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="stat-bar-3" data-testid="contract-ops-stat-bar">
+                            <div className="stat-cell">
+                              <span className="stat-value">{emailsSentCount}</span>
+                              <span className="stat-label">Emails Sent</span>
+                            </div>
+                            <div className="stat-cell">
+                              <span className="stat-value">{pendingPasteCards.length}</span>
+                              <span className="stat-label">Paste Cards</span>
+                            </div>
+                            <div className="stat-cell">
+                              <span className="stat-value">{repliesCount}</span>
+                              <span className="stat-label">Replies</span>
+                            </div>
+                          </div>
+
+                          <div className="item-box queue-card" data-testid="contract-ops-dispatch-wave">
+                            <div className="queue-card-head">
+                              <strong style={{ fontSize: 14 }}>Dispatch Wave</strong>
+                              <span className="queue-channel-pill">
+                                {wave
+                                  ? `${wave.email_direct_count} EMAIL_DIRECT · ${wave.ats_count} ATS`
+                                  : "No queue"}
+                              </span>
+                            </div>
+                            <div className="muted" style={{ fontSize: 12 }}>
+                              {wave
+                                ? `${wave.queue_file} · ${readyCount} automated target(s) ready`
+                                : "Run dispatch_router.py to stage EMAIL_DIRECT / ATS targets."}
+                            </div>
+                            <div className="pill-row">
+                              {waveTrigger ? (
+                                <button
+                                  type="button"
+                                  disabled
+                                  className={`pill-btn recon-btn is-${waveTrigger.status}`}
+                                  data-testid="fire-wave-btn"
+                                >
+                                  <span className="recon-dot" aria-hidden="true" />
+                                  {waveTrigger.status === "running"
+                                    ? "Wave Running…"
+                                    : "Wave Queued…"}
+                                </button>
+                              ) : !armedWaveDispatch ? (
+                                <button
+                                  type="button"
+                                  disabled={isWaveBusy || readyCount === 0}
+                                  className="pill-btn pill-primary"
+                                  data-testid="fire-wave-arm-btn"
+                                  onClick={() => setArmedWaveDispatch(true)}
+                                >
+                                  Fire Approved Dispatch Wave ({readyCount})
+                                </button>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={isWaveBusy}
+                                    className="pill-btn pill-primary"
+                                    data-testid="fire-wave-confirm-btn"
+                                    onClick={() => {
+                                      setArmedWaveDispatch(false);
+                                      void handleTrigger(
+                                        "contract_ops_dispatch_live",
+                                        "contract-ops"
+                                      );
+                                    }}
+                                  >
+                                    Tap Again to Confirm Fire ({readyCount})
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="pill-btn"
+                                    onClick={() => setArmedWaveDispatch(false)}
+                                  >
+                                    Cancel
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+
+                          {dispatchLog.length > 0 && (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                              <div className="section-label" style={{ margin: 0 }}>
+                                Recent Dispatches ({dispatchLog.length})
+                              </div>
+                              {dispatchLog.slice(0, 12).map((entry) => (
+                                <div key={entry.id} className="item-box queue-card">
+                                  <div className="queue-card-head">
+                                    <strong style={{ fontSize: 13 }}>{entry.company}</strong>
+                                    <span className="queue-channel-pill">{entry.channel}</span>
+                                  </div>
+                                  <div className="muted" style={{ fontSize: 12 }}>
+                                    {entry.role}
+                                  </div>
+                                  <div className="muted" style={{ fontSize: 11 }}>
+                                    {entry.timestamp}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {pendingPasteCards.length > 0 && (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                              <div className="section-label" style={{ margin: 0 }}>
+                                Paste Cards · PORTAL_ASSIST ({pendingPasteCards.length})
+                              </div>
+                              {pendingPasteCards.map((card) => {
+                                const isHttpUrl = /^https?:\/\//i.test(card.url);
+                                return (
+                                  <div key={card.id} className="item-box queue-card">
+                                    <div className="queue-card-head">
+                                      <strong style={{ fontSize: 14 }}>
+                                        {card.title || `${card.company} — ${card.role}`}
+                                      </strong>
+                                      <span className="queue-channel-pill">
+                                        {card.score != null ? `${card.score}` : "PORTAL"}
+                                      </span>
+                                    </div>
+                                    {card.assist_reason && (
+                                      <div className="muted" style={{ fontSize: 11 }}>
+                                        {card.assist_reason}
+                                      </div>
+                                    )}
+                                    {card.paste_pitch && (
+                                      <div className="queue-inline-text">{card.paste_pitch}</div>
+                                    )}
+                                    <div className="pill-row">
+                                      {card.paste_pitch && (
+                                        <button
+                                          type="button"
+                                          className="pill-btn pill-primary"
+                                          onClick={() =>
+                                            void handleCopyText(card.paste_pitch, card.company)
+                                          }
+                                        >
+                                          Copy Pitch
+                                        </button>
+                                      )}
+                                      {isHttpUrl && (
+                                        <a
+                                          href={card.url}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="pill-btn queue-link-btn"
+                                        >
+                                          Open Link
+                                        </a>
+                                      )}
+                                      <button
+                                        type="button"
+                                        disabled={busyId === card.id}
+                                        className="pill-btn"
+                                        onClick={() =>
+                                          void handleQueueAction(
+                                            "contract-ops",
+                                            {
+                                              id: card.id,
+                                              factory: "contract-ops",
+                                              target: card.title,
+                                              channel: "portal",
+                                              apply_url: card.url,
+                                              clipboard_text: card.paste_pitch,
+                                              status: card.status,
+                                            },
+                                            "Mark Applied"
+                                          )
+                                        }
+                                      >
+                                        Mark Applied
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
                     {pendingQueue.length > 0 && (
                       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                         <div className="section-label" style={{ margin: 0 }}>
@@ -710,15 +1558,47 @@ export function App() {
                         </div>
                         {pendingQueue.map((item) => {
                           const choices = resolveQueueChoices(item);
+                          const isMapsLink = isGoogleMapsUrl(item.apply_url);
+                          const showNonMapsMeta = Boolean(
+                            item.attachment || (item.apply_url && !isMapsLink)
+                          );
                           return (
                             <div key={item.id} className="item-box queue-card">
                               <div className="queue-card-head">
                                 <strong style={{ fontSize: 14 }}>{item.target}</strong>
                                 <span className="queue-channel-pill">{item.channel}</span>
                               </div>
-                              {(item.attachment || item.apply_url) && (
+                              {item.clipboard_text && (
+                                <div className="queue-inline-text">{item.clipboard_text}</div>
+                              )}
+                              {showNonMapsMeta && (
                                 <div className="muted queue-meta">
                                   {item.attachment ? `📎 ${item.attachment}` : item.apply_url}
+                                </div>
+                              )}
+                              {(isMapsLink || item.clipboard_text) && (
+                                <div className="pill-row queue-quick-actions">
+                                  {isMapsLink && item.apply_url && (
+                                    <a
+                                      href={item.apply_url}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="pill-btn queue-link-btn"
+                                    >
+                                      Open in Maps
+                                    </a>
+                                  )}
+                                  {item.clipboard_text && (
+                                    <button
+                                      type="button"
+                                      className="pill-btn"
+                                      onClick={() =>
+                                        void handleCopyText(item.clipboard_text!, item.target)
+                                      }
+                                    >
+                                      Copy
+                                    </button>
+                                  )}
                                 </div>
                               )}
                               <div className="pill-row">
@@ -756,25 +1636,27 @@ export function App() {
                           return (
                             <div key={b.id} className="item-box">
                               <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                                <strong style={{ fontSize: 14 }}>{b.title}</strong>
+                                <strong style={{ fontSize: 14 }}>{cleanDisplayText(b.title)}</strong>
                                 {chosen && <span className="ok-tag">✓ {chosen}</span>}
                               </div>
-                              <div className="muted">{b.detail}</div>
-                              <div className="pill-row">
-                                {b.options.map((opt) => (
-                                  <button
-                                    key={opt}
-                                    type="button"
-                                    disabled={busyId === b.id}
-                                    className={`pill-btn ${chosen === opt ? "selected" : ""}`}
-                                    onClick={() =>
-                                      void handleDecision(b.id, selectedFactory.slug, b.title, opt)
-                                    }
-                                  >
-                                    {opt}
-                                  </button>
-                                ))}
-                              </div>
+                              <div className="muted">{cleanDisplayText(b.detail)}</div>
+                              {b.options.length > 0 && (
+                                <div className="pill-row">
+                                  {b.options.map((opt) => (
+                                    <button
+                                      key={opt}
+                                      type="button"
+                                      disabled={busyId === b.id}
+                                      className={`pill-btn ${chosen === opt ? "selected" : ""}`}
+                                      onClick={() =>
+                                        void handleDecision(b.id, selectedFactory.slug, b.title, opt)
+                                      }
+                                    >
+                                      {opt}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
                             </div>
                           );
                         })}
@@ -802,57 +1684,69 @@ export function App() {
                                   <span>·</span>
                                   <span>{story.kind === "milestone" ? "Milestone" : "Update"}</span>
                                 </div>
-                                <div style={{ fontWeight: 600, fontSize: 14 }}>{story.headline}</div>
+                                <div style={{ fontWeight: 600, fontSize: 14 }}>{cleanDisplayText(story.headline)}</div>
                               </button>
-                              {open && <div className="news-detail">{story.detail}</div>}
+                              {open && <div className="news-detail">{cleanDisplayText(story.detail)}</div>}
                             </div>
                           );
                         })
                       )}
                     </div>
+                    {(selectedFactory.slug === "home" ||
+                      selectedFactory.slug === "contract-ops") &&
+                      (state?.snapshot.bulletin ?? []).length > 0 && (
+                        <div
+                          style={{ display: "flex", flexDirection: "column", gap: 8 }}
+                          data-testid="relocated-inbox-bulletin"
+                        >
+                          <div className="section-label" style={{ margin: 0 }}>
+                            Inbox Bulletin Highlights ({state.snapshot.bulletin.length})
+                          </div>
+                          {state.snapshot.bulletin.map((item) => {
+                            const chosen = decisions[item.id]?.choice;
+                            return (
+                              <div key={item.id} className="item-box">
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    justifyContent: "space-between",
+                                    gap: 8,
+                                  }}
+                                >
+                                  <strong style={{ fontSize: 14 }}>{cleanDisplayText(item.title)}</strong>
+                                  {chosen && <span className="ok-tag">✓ {chosen}</span>}
+                                </div>
+                                <div className="muted">{cleanDisplayText(item.detail)}</div>
+                                <div className="pill-row">
+                                  {item.options.map((opt) => (
+                                    <button
+                                      key={opt}
+                                      type="button"
+                                      disabled={busyId === item.id}
+                                      className={`pill-btn ${chosen === opt ? "selected" : ""}`}
+                                      onClick={() =>
+                                        void handleDecision(
+                                          item.id,
+                                          item.category,
+                                          item.title,
+                                          opt
+                                        )
+                                      }
+                                    >
+                                      {opt}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                   </section>
                   );
                 })()}
               </>
             )}
-
-            {state &&
-              state.snapshot.factories.length > 0 &&
-              !selectedFactory &&
-              state.snapshot.bulletin.length > 0 && (
-                  <section className="card">
-                    <h2 className="section-label" style={{ margin: 0 }}>
-                      Inbox Bulletin Highlights ({state.snapshot.bulletin.length})
-                    </h2>
-                    {state.snapshot.bulletin.map((item) => {
-                      const chosen = decisions[item.id]?.choice;
-                      return (
-                        <div key={item.id} className="item-box">
-                          <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                            <strong style={{ fontSize: 14 }}>{item.title}</strong>
-                            {chosen && <span className="ok-tag">✓ {chosen}</span>}
-                          </div>
-                          <div className="muted">{item.detail}</div>
-                          <div className="pill-row">
-                            {item.options.map((opt) => (
-                              <button
-                                key={opt}
-                                type="button"
-                                disabled={busyId === item.id}
-                                className={`pill-btn ${chosen === opt ? "selected" : ""}`}
-                                onClick={() =>
-                                  void handleDecision(item.id, item.category, item.title, opt)
-                                }
-                              >
-                                {opt}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </section>
-                )}
           </>
         )}
 
@@ -911,7 +1805,7 @@ export function App() {
                     value={remDue}
                     onChange={(e) => setRemDue(e.target.value)}
                   />
-                  <button type="submit" className="primary-btn">
+                  <button type="submit" className="primary-btn" disabled={busyId === "reminder-add"}>
                     Add
                   </button>
                 </div>
@@ -927,6 +1821,7 @@ export function App() {
                     <button
                       type="button"
                       className="pill-btn"
+                      disabled={busyId === `reminder:${r.id}`}
                       onClick={() => void handleCompleteReminder(r.id)}
                     >
                       Done
@@ -969,19 +1864,19 @@ export function App() {
                   value={doneText}
                   onChange={(e) => setDoneText(e.target.value)}
                 />
-                <button type="submit" className="primary-btn">
+                <button type="submit" className="primary-btn" disabled={busyId === "win-add"}>
                   Log
                 </button>
               </form>
               {(state?.completed ?? []).map((c) => (
                 <div key={c.id} className="item-box">
                   <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                    <strong>✓ {c.title}</strong>
-                    <span className="muted">{c.date}</span>
+                    <strong>✓ {cleanDisplayText(c.title)}</strong>
+                    <span className="muted ledger-date">{c.date}</span>
                   </div>
                   <div className="muted">
                     {c.area} · {c.done_by}
-                    {c.notes ? ` — ${c.notes}` : ""}
+                    {c.notes ? ` — ${cleanDisplayText(c.notes)}` : ""}
                   </div>
                 </div>
               ))}
@@ -989,6 +1884,12 @@ export function App() {
           </>
         )}
       </main>
+
+      {statusBanner && (
+        <div className="floating-toast" role="status" aria-live="polite" data-testid="status-banner">
+          {statusBanner}
+        </div>
+      )}
 
       <nav className="bottom-nav">
         <button
