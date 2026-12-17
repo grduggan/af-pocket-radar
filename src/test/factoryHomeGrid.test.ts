@@ -1,10 +1,19 @@
 import { describe, expect, it } from "vitest";
 import { LocalFactoryAckStore } from "../local/ackStore";
 import {
+  applyFactoryOrder,
+  cleanDisplayText,
   computeFactoryDeltaBadge,
   factoryMonogram,
+  formatFactoryTitle,
+  MOUSE_DRAG_ACTIVATE_PX,
+  resolveFactoryEmoji,
   resolveFactoryHealth,
   resolveSnapshotFreshness,
+  shouldActivateMouseDrag,
+  shouldCancelTouchHold,
+  TOUCH_DRAG_HOLD_MS,
+  TOUCH_SCROLL_CANCEL_PX,
 } from "../shared/factoryHealth";
 import type { FactoryTile, OutboxQueueItem } from "../shared/types";
 import { evaluateRemoteQueueAction } from "../worker/queue-sync";
@@ -102,6 +111,28 @@ describe("Factory Home Grid Health & Badge Rollup", () => {
       health: "yellow",
       orb: "🟡",
       label: "Dirty Git",
+      activeBlockers: 0,
+    });
+
+    // Active ADR-010 lease in blockers[] -> Yellow (NEVER Red Blocker)
+    const tileWithLease = makeTile({
+      leased: true,
+      blockers: [
+        {
+          id: "lease-1",
+          lane: "in_flight",
+          kind: "active_lease",
+          title: "Active ADR-010 Lease — contract-ops",
+          detail: "Active session · 1h 35m left",
+          options: [],
+        },
+      ],
+    });
+    expect(resolveFactoryHealth(tileWithLease)).toMatchObject({
+      health: "yellow",
+      orb: "🟡",
+      label: "Leased",
+      tone: "ready",
       activeBlockers: 0,
     });
   });
@@ -264,9 +295,97 @@ describe("Factory Home Grid Health & Badge Rollup", () => {
       label: "Synced 15m ago",
       stale: false,
     });
+    expect(resolveSnapshotFreshness("2026-12-16T13:44:00.000Z", now)).toEqual({
+      label: "Synced 16m ago",
+      stale: true,
+    });
     expect(resolveSnapshotFreshness("2026-12-14T10:00:00.000Z", now)).toEqual({
       label: "Stale (2d ago)",
       stale: true,
     });
+  });
+
+  it("formats factory titles in Title Case and applies custom drag-and-drop order", () => {
+    expect(formatFactoryTitle("galley")).toBe("Galley");
+    expect(formatFactoryTitle("web-fleet")).toBe("Web Fleet");
+    expect(formatFactoryTitle("auto-sales")).toBe("Auto Sales");
+    expect(formatFactoryTitle("print-shop")).toBe("Print Shop");
+    expect(formatFactoryTitle("app-foundry")).toBe("App Foundry");
+    expect(formatFactoryTitle("contract-ops")).toBe("Contract Ops");
+
+    const factories = [
+      makeTile({ slug: "galley" }),
+      makeTile({ slug: "home" }),
+      makeTile({ slug: "web-fleet" }),
+      makeTile({ slug: "app-foundry" }),
+    ];
+
+    // Custom order places app-foundry first, preserves future/unlisted factories at the end
+    const reordered = applyFactoryOrder(factories, ["app-foundry", "galley", "unknown-slug"]);
+    expect(reordered.map((f) => f.slug)).toEqual([
+      "app-foundry",
+      "galley",
+      "home",
+      "web-fleet",
+    ]);
+  });
+
+  it("strips raw markdown backticks and ** wrappers with cleanDisplayText", () => {
+    expect(cleanDisplayText("")).toBe("");
+    expect(cleanDisplayText("**Deploy** `af-pocket-radar` to **Cloudflare**")).toBe(
+      "Deploy af-pocket-radar to Cloudflare"
+    );
+    expect(cleanDisplayText("Check `intake/NEXT_PROMPT.md` and **verify**")).toBe(
+      "Check intake/NEXT_PROMPT.md and verify"
+    );
+    expect(cleanDisplayText("Plain text without markdown")).toBe("Plain text without markdown");
+  });
+
+  it("enforces touch 280ms hold / 6px scroll-cancel and mouse 7px drag thresholds", () => {
+    expect(TOUCH_DRAG_HOLD_MS).toBe(280);
+    expect(TOUCH_SCROLL_CANCEL_PX).toBe(6);
+    expect(MOUSE_DRAG_ACTIVATE_PX).toBe(7);
+
+    // Touch hold stays armed within 6px movement
+    expect(shouldCancelTouchHold(0, 0)).toBe(false);
+    expect(shouldCancelTouchHold(3, 4)).toBe(false); // hypot = 5 <= 6
+    expect(shouldCancelTouchHold(0, 6)).toBe(false);
+
+    // Touch hold cancels immediately when vertical or total movement exceeds 6px
+    expect(shouldCancelTouchHold(0, 7)).toBe(true);
+    expect(shouldCancelTouchHold(0, -7)).toBe(true);
+    expect(shouldCancelTouchHold(5, 5)).toBe(true); // hypot ~7.07 > 6
+
+    // Mouse activates drag beyond 7px
+    expect(shouldActivateMouseDrag(5, 4)).toBe(false); // hypot ~6.4 <= 7
+    expect(shouldActivateMouseDrag(0, 7)).toBe(false);
+    expect(shouldActivateMouseDrag(6, 5)).toBe(true); // hypot ~7.81 > 7
+  });
+
+  it("maps each factory slug to its logical emoji when icon is missing, generic, or a geometric shape", () => {
+    const expected: Record<string, string> = {
+      "web-fleet": "🌐",
+      "auto-sales": "🚗",
+      studio: "🎬",
+      "print-shop": "🖨️",
+      "app-foundry": "📱",
+      "contract-ops": "📋",
+      galley: "🍳",
+      home: "🏠",
+      garage: "🔧",
+      core: "⚙️",
+    };
+
+    for (const [slug, emoji] of Object.entries(expected)) {
+      expect(resolveFactoryEmoji(slug)).toBe(emoji);
+      expect(resolveFactoryEmoji(slug, "")).toBe(emoji);
+      expect(resolveFactoryEmoji(slug, "⚙️")).toBe(emoji);
+      expect(resolveFactoryEmoji(slug, "🔵")).toBe(emoji);
+      expect(resolveFactoryEmoji(slug, "🟩")).toBe(emoji);
+      expect(resolveFactoryEmoji(slug, "🏭")).toBe(emoji);
+    }
+
+    expect(resolveFactoryEmoji("app-foundry", "🚀")).toBe("🚀");
+    expect(resolveFactoryEmoji("unknown-factory")).toBe("⚙️");
   });
 });

@@ -1334,6 +1334,11 @@ export function App() {
                                               <div className="muted" style={{ fontSize: 11 }}>
                                                 {cleanFunnelText(lead.channel)}
                                               </div>
+                                              {cleanFunnelText(lead.reply_status) && (
+                                                <div style={{ fontSize: 11, color: "#93c5fd" }}>
+                                                  {cleanFunnelText(lead.reply_status)}
+                                                </div>
+                                              )}
                                               <div className="funnel-lead-foot">
                                                 <span className="muted" style={{ fontSize: 11 }}>
                                                   {lead.submitted_at

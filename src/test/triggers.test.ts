@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { LocalTriggerStore } from "../local/triggerStore";
+import { statusForChoice } from "../shared/outbox";
 import {
   findActiveTrigger,
   isTriggerActive,
@@ -75,5 +76,19 @@ describe("Remote Triggers Validation & Outbox Queue", () => {
 
     store.updateStatus(res1.trigger!.id, "completed");
     expect(findActiveTrigger(store.list(), "run_rounds")).toBeUndefined();
+  });
+
+  it("validates contract_ops_dispatch_live trigger and Mark Applied pill status", () => {
+    expect(
+      validateTriggerInput({
+        command: "contract_ops_dispatch_live",
+        factory: "contract-ops",
+      })
+    ).toEqual({
+      ok: true,
+      command: "contract_ops_dispatch_live",
+      factory: "contract-ops",
+    });
+    expect(statusForChoice("Mark Applied")).toBe("applied");
   });
 });

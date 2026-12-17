@@ -8,6 +8,7 @@ import type {
   PocketRadarState,
   PocketSnapshot,
   QueueActionSyncRecord,
+  QueuedPrompt,
   RadarMessage,
   ReminderRecord,
   RemoteTrigger,
@@ -115,6 +116,14 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         status TEXT NOT NULL,
         requested_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS queued_prompts (
+        id TEXT PRIMARY KEY,
+        workspace TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        source TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        created_at TEXT NOT NULL
+      );
     `);
   }
 
@@ -130,8 +139,24 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
     }
   }
 
+  private loadFactoryOrder(): string[] {
+    const rows = this.sql
+      .exec<{ value: string }>("SELECT value FROM kv_store WHERE key = 'factory_order'")
+      .toArray();
+    if (!rows.length) return [];
+    try {
+      const parsed = JSON.parse(rows[0].value);
+      return Array.isArray(parsed)
+        ? parsed.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
   private loadState(): PocketRadarState {
     const snapshot = this.loadSnapshot();
+    const factory_order = this.loadFactoryOrder();
 
     const decisionRows = this.sql
       .exec<{
@@ -228,6 +253,25 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
 
     const queues = this.loadQueuesMap();
     const triggers = this.loadTriggers();
+    const queued_prompts = this.loadQueuedPrompts();
+    const appliedQueueIds = new Set(
+      (queues["contract-ops"] ?? [])
+        .filter((it) => it.status === "applied")
+        .map((it) => it.id)
+    );
+    if (appliedQueueIds.size > 0) {
+      snapshot.factories = snapshot.factories.map((fac) => {
+        if (fac.slug !== "contract-ops" || !Array.isArray(fac.paste_cards)) {
+          return fac;
+        }
+        return {
+          ...fac,
+          paste_cards: fac.paste_cards.map((card) =>
+            appliedQueueIds.has(card.id) ? { ...card, status: "applied" } : card
+          ),
+        };
+      });
+    }
 
     return {
       snapshot,
@@ -239,7 +283,46 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       last_seen_at,
       queues,
       triggers,
+      queued_prompts,
+      factory_order,
     };
+  }
+
+  private loadQueuedPrompts(statusFilter?: "queued" | "staged"): QueuedPrompt[] {
+    const rows = statusFilter
+      ? this.sql
+          .exec<{
+            id: string;
+            workspace: string;
+            prompt: string;
+            source: string;
+            status: string;
+            created_at: string;
+          }>(
+            "SELECT id, workspace, prompt, source, status, created_at FROM queued_prompts WHERE status = ? ORDER BY created_at ASC LIMIT 20",
+            statusFilter
+          )
+          .toArray()
+      : this.sql
+          .exec<{
+            id: string;
+            workspace: string;
+            prompt: string;
+            source: string;
+            status: string;
+            created_at: string;
+          }>(
+            "SELECT id, workspace, prompt, source, status, created_at FROM queued_prompts ORDER BY created_at DESC LIMIT 10"
+          )
+          .toArray();
+    return rows.map((r) => ({
+      id: r.id,
+      workspace: r.workspace,
+      prompt: r.prompt,
+      source: r.source,
+      status: r.status,
+      created_at: r.created_at,
+    }));
   }
 
   private loadTriggers(statusFilter?: TriggerStatus): RemoteTrigger[] {
@@ -552,6 +635,28 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       });
     }
 
+    if (method === "POST" && path === "/factories/order") {
+      const body = await readJsonBody<{ order?: unknown }>(request);
+      if (!body || !Array.isArray(body.order)) {
+        return jsonResponse({ error: "order must be an array of factory slugs" }, 400);
+      }
+      const order = Array.from(
+        new Set(
+          body.order
+            .filter((s): s is string => typeof s === "string")
+            .map((s) => s.trim())
+            .filter((s) => s.length > 0 && !s.includes("/"))
+        )
+      ).slice(0, 100);
+      const now = new Date().toISOString();
+      this.sql.exec(
+        `INSERT OR REPLACE INTO kv_store (key, value, updated_at) VALUES ('factory_order', ?, ?)`,
+        JSON.stringify(order),
+        now
+      );
+      return jsonResponse({ ok: true, factory_order: order });
+    }
+
     if (method === "GET" && path === "/queue") {
       const queues = this.loadQueuesMap();
       const slug = url.searchParams.get("slug")?.trim();
@@ -586,7 +691,23 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
 
       const queues = this.loadQueuesMap();
       const factoryItems = queues[slug] ?? [];
-      const item = factoryItems.find((it) => it.id === id);
+      let item = factoryItems.find((it) => it.id === id);
+      if (!item && slug === "contract-ops" && choice === "Mark Applied") {
+        const snap = this.loadSnapshot();
+        const coFac = snap.factories.find((f) => f.slug === "contract-ops");
+        const pasteCard = coFac?.paste_cards?.find((c) => c.id === id);
+        if (pasteCard) {
+          item = {
+            id: pasteCard.id,
+            factory: "contract-ops",
+            target: pasteCard.title,
+            channel: "portal",
+            apply_url: pasteCard.url,
+            clipboard_text: pasteCard.paste_pitch,
+            status: pasteCard.status || "pending",
+          };
+        }
+      }
       const outcome = evaluateRemoteQueueAction(item, {
         slug,
         id,
@@ -678,6 +799,44 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       return jsonResponse({ ok: true, triggers: this.loadTriggers(), state: this.loadState() });
     }
 
+    if (method === "GET" && path === "/prompts") {
+      return jsonResponse({ ok: true, prompts: this.loadQueuedPrompts() });
+    }
+
+    if (method === "POST" && path === "/prompts") {
+      const body = await readJsonBody<{ workspace?: unknown; prompt?: unknown; source?: unknown }>(request);
+      if (!body) return jsonResponse({ ok: false, error: "Invalid JSON payload" }, 400);
+      const workspace = String(body.workspace ?? "core").trim().toLowerCase();
+      if (!/^[a-z0-9][a-z0-9_-]{0,39}$/.test(workspace)) {
+        return jsonResponse({ ok: false, error: "Invalid workspace slug" }, 400);
+      }
+      const promptText = String(body.prompt ?? "").trim();
+      if (!promptText) {
+        return jsonResponse({ ok: false, error: "Prompt text is required" }, 400);
+      }
+      const source = String(body.source ?? "pocket-radar").trim().slice(0, 64) || "pocket-radar";
+      const id = `prm-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+      const createdAt = new Date().toISOString();
+      this.sql.exec(
+        `INSERT INTO queued_prompts (id, workspace, prompt, source, status, created_at)
+         VALUES (?, ?, ?, ?, 'queued', ?)`,
+        id,
+        workspace,
+        promptText,
+        source,
+        createdAt
+      );
+      const queuedPrompt: QueuedPrompt = {
+        id,
+        workspace,
+        prompt: promptText,
+        source,
+        status: "queued",
+        created_at: createdAt,
+      };
+      return jsonResponse({ ok: true, prompt: queuedPrompt, state: this.loadState() }, 201);
+    }
+
     if (method === "GET" && path === "/sync/outbox") {
       const state = this.loadState();
       const pendingDecisions = Object.values(state.decisions).filter((d) => !d.synced);
@@ -703,6 +862,7 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         synced: Boolean(r.synced),
       }));
       const pendingTriggers = this.loadTriggers("queued");
+      const pendingPrompts = this.loadQueuedPrompts("queued");
 
       const markSynced = url.searchParams.get("ack") === "1";
       if (markSynced) {
@@ -710,6 +870,7 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         this.sql.exec("UPDATE messages SET synced = 1 WHERE sender = 'ME' AND synced = 0");
         this.sql.exec("UPDATE queue_actions SET synced = 1 WHERE synced = 0");
         this.sql.exec("UPDATE remote_triggers SET status = 'running' WHERE status = 'queued'");
+        this.sql.exec("UPDATE queued_prompts SET status = 'staged' WHERE status = 'queued'");
       }
       return jsonResponse({
         ok: true,
@@ -718,6 +879,7 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         pending_messages: pendingMessages,
         pending_queue_actions: pendingQueueActions,
         pending_triggers: pendingTriggers,
+        pending_prompts: pendingPrompts,
         open_reminders: state.reminders.filter((r) => r.status === "open"),
       });
     }

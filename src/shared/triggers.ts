@@ -5,6 +5,7 @@ export const VALID_TRIGGER_COMMANDS: readonly TriggerCommand[] = [
   "check_email",
   "scan_contract_ops",
   "run_factory_round",
+  "contract_ops_dispatch_live",
 ];
 
 export const VALID_TRIGGER_STATUSES: readonly TriggerStatus[] = [
@@ -103,5 +104,7 @@ export function triggerCommandLabel(command: TriggerCommand): string {
       return "Contract Ops";
     case "run_factory_round":
       return "Run Recon";
+    case "contract_ops_dispatch_live":
+      return "Dispatch Wave";
   }
 }
