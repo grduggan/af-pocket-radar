@@ -13,26 +13,35 @@ import {
 } from "../shared/factoryHealth";
 import { campusTheme } from "../shared/factoryPalette";
 import {
-  cleanFunnelText,
   computeContractOpsStatusStrip,
-  filterFunnelLeadsByStage,
-  FUNNEL_STAGES,
   getFunnelStageCount,
+  getQuarantinedCount,
   partitionContractOpsCards,
   resolveDealBadgeTone,
-  resolveLeadHref,
 } from "../shared/contractOpsFunnel";
 import { resolveQueueChoices } from "../shared/outbox";
+import {
+  buildAppleMapsUrl,
+  countOpenFieldOpsTargets,
+  extractTelHref,
+  FIELD_OPS_STATUS_OPTIONS,
+  fieldOpsStatusLabel,
+  mergeFieldNotesIntoTargets,
+  normalizeFieldOpsStatus,
+  type CanonicalFieldOpsStatus,
+} from "../shared/studioFieldOps";
 import {
   findActiveTrigger,
   triggerCommandLabel,
 } from "../shared/triggers";
 import type {
-  ContractOpsFunnelStage,
   FactoryTile,
   OutboxQueueItem,
+  PasteCard,
   PocketRadarState,
   RemoteTrigger,
+  StudioFieldNote,
+  StudioFieldOpsTarget,
   TriggerCommand,
 } from "../shared/types";
 
@@ -100,6 +109,34 @@ interface AuthStatus {
   userLabel: string;
 }
 
+const TOMBSTONE_STORAGE_KEY = "pr_tombstones_v1";
+
+function loadTombstones(): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(TOMBSTONE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveTombstones(map: Record<string, string>): void {
+  try {
+    window.localStorage.setItem(TOMBSTONE_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function formatSentTimeHHMM(iso?: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
 export function App() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [passcode, setPasscode] = useState("");
@@ -115,10 +152,14 @@ export function App() {
   const [tab, setTab] = useState<TabId>("board");
   const [focusedSlug, setFocusedSlug] = useState<string | null>(null);
   const [expandedNewsId, setExpandedNewsId] = useState<string | null>(null);
-  const [armedWaveDispatch, setArmedWaveDispatch] = useState(false);
-  const [funnelStage, setFunnelStage] = useState<ContractOpsFunnelStage | null>(null);
-  const [contractOpsTab, setContractOpsTab] = useState<"deals" | "portals" | "funnel">("deals");
+  const [contractOpsTab, setContractOpsTab] = useState<"deals" | "portals">("deals");
+  const [coDrawerOpen, setCoDrawerOpen] = useState(false);
   const [expandedReplyIds, setExpandedReplyIds] = useState<Record<string, boolean>>({});
+  const [expandedHistoryIds, setExpandedHistoryIds] = useState<Record<string, boolean>>({});
+  const [editedReplies, setEditedReplies] = useState<Record<string, string>>({});
+  const [confirmSendId, setConfirmSendId] = useState<string | null>(null);
+  const [sendingCardIds, setSendingCardIds] = useState<Record<string, boolean>>({});
+  const [tombstonedIds, setTombstonedIds] = useState<Record<string, string>>(() => loadTombstones());
   const [copiedCardId, setCopiedCardId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -133,6 +174,19 @@ export function App() {
   const [customOrder, setCustomOrder] = useState<string[]>(() => loadLocalFactoryOrder());
   const [dragSlug, setDragSlug] = useState<string | null>(null);
   const [dragOverSlug, setDragOverSlug] = useState<string | null>(null);
+
+  const [studioSubApp, setStudioSubApp] = useState<"grid" | "field-ops">("grid");
+  const [fieldOpsFilter, setFieldOpsFilter] = useState<"all" | CanonicalFieldOpsStatus>("all");
+  const [expandedShopSlug, setExpandedShopSlug] = useState<string | null>(null);
+  const [fieldNoteDrafts, setFieldNoteDrafts] = useState<Record<string, string>>({});
+  const [fieldStatusDrafts, setFieldStatusDrafts] = useState<Record<string, CanonicalFieldOpsStatus>>({});
+  const [listeningShopSlug, setListeningShopSlug] = useState<string | null>(null);
+  const speechRef = useRef<{ stop?: () => void; abort?: () => void } | null>(null);
+  const speechSupported = useMemo(() => {
+    if (typeof window === "undefined") return false;
+    const w = window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown };
+    return Boolean(w.SpeechRecognition || w.webkitSpeechRecognition);
+  }, []);
   const dragMetaRef = useRef<{
     slug: string;
     startX: number;
@@ -286,7 +340,17 @@ export function App() {
       if (res.ok) {
         const data = (await res.json()) as { state: PocketRadarState };
         setState(data.state);
-        setStatusBanner(`Queued: "${choice}"`);
+        const normChoice = choice.trim().toLowerCase();
+        if (normChoice === "done" || normChoice === "snooze 3d" || normChoice === "skip") {
+          setTombstonedIds((prev) => {
+            const next = { ...prev, [itemId]: choice };
+            saveTombstones(next);
+            return next;
+          });
+          setStatusBanner(normChoice === "snooze 3d" ? "Snoozed 3d" : "Marked Done");
+        } else {
+          setStatusBanner(`Queued: "${choice}"`);
+        }
         window.setTimeout(() => setStatusBanner(""), 2200);
       }
     } finally {
@@ -326,7 +390,30 @@ export function App() {
           const targetSlug = item.factory || factorySlug;
           setQueues((prev) => ({ ...prev, [targetSlug]: data.items! }));
         }
-        setStatusBanner(choice === "Copy + Open" ? "Copied & opened" : `${choice}: ${item.target}`);
+        const normChoice = choice.trim().toLowerCase();
+        if (
+          normChoice === "done" ||
+          normChoice === "snooze 3d" ||
+          normChoice === "hold 3d" ||
+          normChoice === "skip" ||
+          normChoice === "mark sent" ||
+          normChoice === "mark done" ||
+          normChoice === "mark sent / done" ||
+          normChoice === "mark applied"
+        ) {
+          setTombstonedIds((prev) => {
+            const next = { ...prev, [item.id]: choice };
+            saveTombstones(next);
+            return next;
+          });
+        }
+        if (normChoice === "snooze 3d" || normChoice === "hold 3d") {
+          setStatusBanner("Snoozed 3d");
+        } else if (normChoice === "done" || normChoice === "mark done" || normChoice === "mark sent / done") {
+          setStatusBanner("Marked Done");
+        } else {
+          setStatusBanner(choice === "Copy + Open" ? "Copied & opened" : `${choice}: ${item.target}`);
+        }
       } else {
         setStatusBanner(data.error || `Failed: ${choice}`);
       }
@@ -334,6 +421,74 @@ export function App() {
     } finally {
       setBusyId(null);
     }
+  };
+
+  const handleDismissCard = async (
+    card: PasteCard,
+    choice: "Done" | "Snooze 3d" | "Mark Sent / Done"
+  ) => {
+    setTombstonedIds((prev) => {
+      const next = { ...prev, [card.id]: choice };
+      saveTombstones(next);
+      return next;
+    });
+    setStatusBanner(choice === "Snooze 3d" ? "Snoozed 3d" : "Marked Done");
+    window.setTimeout(() => setStatusBanner(""), 2400);
+    await handleQueueAction(
+      "contract-ops",
+      {
+        id: card.id,
+        factory: "contract-ops",
+        target: card.title || card.company,
+        channel: card.channel || "deal_reply",
+        apply_url: card.portal_url || card.url,
+        clipboard_text: editedReplies[card.id] ?? card.guided_reply ?? card.paste_pitch,
+        status: card.status,
+      },
+      choice
+    );
+  };
+
+  const handleSendDealReply = async (card: PasteCard) => {
+    const editedBody = (editedReplies[card.id] ?? card.guided_reply ?? card.paste_pitch ?? "").trim();
+    const imapRef = (card.imap_ref || "").trim();
+    if (!editedBody || !imapRef) {
+      setStatusBanner("Missing reply text or email reference.");
+      window.setTimeout(() => setStatusBanner(""), 2400);
+      return;
+    }
+    const actionId = `send-${card.id}-${Date.now()}`;
+    setConfirmSendId(null);
+    setSendingCardIds((prev) => ({ ...prev, [card.id]: true }));
+    try {
+      const res = await fetch("/api/deal-reply/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({
+          action_id: actionId,
+          card_id: card.id,
+          imap_ref: imapRef,
+          edited_body: editedBody,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        state?: PocketRadarState;
+      };
+      if (res.ok && data.ok) {
+        if (data.state) setState(data.state);
+        setStatusBanner("Email queued for send");
+      } else {
+        setSendingCardIds((prev) => ({ ...prev, [card.id]: false }));
+        setStatusBanner(data.error || "Send failed");
+      }
+    } catch {
+      setSendingCardIds((prev) => ({ ...prev, [card.id]: false }));
+      setStatusBanner("Network error queuing email");
+    }
+    window.setTimeout(() => setStatusBanner(""), 2600);
   };
 
   const handleCopyText = async (text: string, target: string, cardId?: string) => {
@@ -367,7 +522,6 @@ export function App() {
   const handleOpenFactory = async (slug: string) => {
     setFocusedSlug(slug);
     setExpandedNewsId(null);
-    setArmedWaveDispatch(false);
     const optimisticNow = new Date().toISOString();
     setLastSeenMap((prev) => ({ ...prev, [slug]: optimisticNow }));
     try {
@@ -430,6 +584,150 @@ export function App() {
       window.setTimeout(() => setStatusBanner(""), 2600);
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleSaveFieldNote = async (target: StudioFieldOpsTarget) => {
+    const lockKey = `field-note:${target.slug}`;
+    if (busyId === lockKey) return;
+    setBusyId(lockKey);
+    const nextStatus = fieldStatusDrafts[target.slug] ?? normalizeFieldOpsStatus(target.status);
+    const noteText = (fieldNoteDrafts[target.slug] ?? "").trim();
+    const newNote: StudioFieldNote = {
+      id: typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `fn-${Date.now()}`,
+      target_slug: target.slug,
+      status: nextStatus,
+      note: noteText,
+      created_at: new Date().toISOString(),
+      synced: false,
+    };
+
+    // Optimistic UI update
+    setState((prev) => {
+      if (!prev) return prev;
+      const existingTargets = prev.snapshot.studio_field_ops ?? [];
+      return {
+        ...prev,
+        snapshot: {
+          ...prev.snapshot,
+          studio_field_ops: mergeFieldNotesIntoTargets(existingTargets, [newNote]),
+        },
+      };
+    });
+    if (noteText) {
+      setFieldNoteDrafts((prev) => ({ ...prev, [target.slug]: "" }));
+    }
+
+    try {
+      const res = await fetch("/api/studio/field-ops/note", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({
+          id: newNote.id,
+          target_slug: newNote.target_slug,
+          status: newNote.status,
+          note: newNote.note,
+          created_at: newNote.created_at,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        state?: PocketRadarState;
+      };
+      if (res.ok && data.ok) {
+        if (data.state) setState(data.state);
+        setStatusBanner(`Saved: ${target.shop_name} (${fieldOpsStatusLabel(nextStatus)})`);
+      } else {
+        setStatusBanner(data.error || "Failed to save field note");
+      }
+      window.setTimeout(() => setStatusBanner(""), 2600);
+    } catch {
+      setStatusBanner("Network error saving field note");
+      window.setTimeout(() => setStatusBanner(""), 2600);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleToggleDictation = (slug: string) => {
+    if (listeningShopSlug === slug) {
+      try {
+        speechRef.current?.stop?.();
+      } catch {
+        // ignore stop errors
+      }
+      setListeningShopSlug(null);
+      return;
+    }
+    if (speechRef.current) {
+      try {
+        speechRef.current.abort?.();
+      } catch {
+        // ignore abort errors
+      }
+    }
+    const w = window as unknown as {
+      SpeechRecognition?: new () => {
+        continuous: boolean;
+        interimResults: boolean;
+        lang: string;
+        onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+        abort: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        continuous: boolean;
+        interimResults: boolean;
+        lang: string;
+        onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+        abort: () => void;
+      };
+    };
+    const RecognitionCtor = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!RecognitionCtor) return;
+
+    const baseDraft = (fieldNoteDrafts[slug] ?? "").trimEnd();
+    const recognition = new RecognitionCtor();
+    recognition.continuous = false;
+    recognition.interimResults = true;
+    recognition.lang = "en-US";
+    recognition.onresult = (event) => {
+      let transcript = "";
+      for (let i = 0; i < event.results.length; i += 1) {
+        const res = event.results[i];
+        if (res && res[0]?.transcript) {
+          transcript += res[0].transcript;
+        }
+      }
+      const trimmed = transcript.trim();
+      if (trimmed) {
+        setFieldNoteDrafts((prev) => ({
+          ...prev,
+          [slug]: baseDraft ? `${baseDraft} ${trimmed}` : trimmed,
+        }));
+      }
+    };
+    recognition.onerror = () => {
+      setListeningShopSlug(null);
+    };
+    recognition.onend = () => {
+      setListeningShopSlug((curr) => (curr === slug ? null : curr));
+    };
+    speechRef.current = recognition;
+    setListeningShopSlug(slug);
+    try {
+      recognition.start();
+    } catch {
+      setListeningShopSlug(null);
     }
   };
 
@@ -772,7 +1070,14 @@ export function App() {
   const decisions = state?.decisions ?? {};
   const freshness = resolveSnapshotFreshness(state?.snapshot.generated_at);
   const remainingBlockers = (f: FactoryTile) =>
-    f.blockers.filter((b) => !decisions[b.id]).length;
+    f.blockers.filter(
+      (b) =>
+        !decisions[b.id] &&
+        b.kind !== "next_up" &&
+        b.kind !== "active_lease" &&
+        b.kind !== "dirty_worktree" &&
+        b.lane !== "in_flight"
+    ).length;
 
   const renderFactoryTile = (f: FactoryTile) => {
     const factoryQueue = queues[f.slug] ?? [];
@@ -920,16 +1225,24 @@ export function App() {
                   >
                     <span className="detail-bar" />
                     <div className="detail-nav-row">
-                      <button
-                        type="button"
-                        className="ghost-btn"
-                        onClick={() => setFocusedSlug(null)}
-                      >
-                        ← Home Grid
-                      </button>
+                      {selectedFactory.slug === "studio" && studioSubApp === "field-ops" ? (
+                        <button
+                          type="button"
+                          className="ghost-btn"
+                          onClick={() => setStudioSubApp("grid")}
+                        >
+                          ← Studio
+                        </button>
+                      ) : (
+                        <span className="muted" style={{ fontSize: 12 }}>
+                          {selectedFactory.slug === "contract-ops" ? "Live Pipeline" : selectedFactory.domain}
+                        </span>
+                      )}
                       <div className="detail-nav-actions">
-                        <span className="muted">{selectedFactory.domain}</span>
-                        {(() => {
+                        {selectedFactory.slug !== "contract-ops" && (
+                          <span className="muted">{selectedFactory.domain}</span>
+                        )}
+                        {selectedFactory.slug !== "contract-ops" && (() => {
                           const factoryTrigger = findActiveTrigger(
                             triggers,
                             "run_factory_round",
@@ -964,29 +1277,28 @@ export function App() {
                         })()}
                       </div>
                     </div>
-                    <div className="detail-head">
-                      <div style={{ minWidth: 0 }}>
-                        <div className="detail-title">
-                          <span aria-hidden="true">{selBadge}</span>
-                          <span>{formatFactoryTitle(selectedFactory.slug)}</span>
-                        </div>
-                        {selectedFactory.slug !== "contract-ops" && (
+                    {selectedFactory.slug !== "contract-ops" && (
+                      <div className="detail-head">
+                        <div style={{ minWidth: 0 }}>
+                          <div className="detail-title">
+                            <span aria-hidden="true">{selBadge}</span>
+                            <span>{formatFactoryTitle(selectedFactory.slug)}</span>
+                          </div>
                           <div className="muted">{selectedFactory.status}</div>
-                        )}
+                        </div>
+                        <div className="detail-pills">
+                          <span className={`status-pill tone-${selHealth.tone}`}>
+                            <span aria-hidden="true">{selHealth.orb}</span>
+                            <span>{selHealth.label}</span>
+                          </span>
+                          <span className="campus-pill">{selectedFactory.campus}</span>
+                        </div>
                       </div>
-                      <div className="detail-pills">
-                        <span className={`status-pill tone-${selHealth.tone}`}>
-                          <span aria-hidden="true">{selHealth.orb}</span>
-                          <span>{selHealth.label}</span>
-                        </span>
-                        <span className="campus-pill">{selectedFactory.campus}</span>
-                      </div>
-                    </div>
+                    )}
 
                     {(selectedFactory.slug === "app-foundry" ||
                       selectedFactory.slug === "core" ||
-                      selectedFactory.slug === "home" ||
-                      selectedFactory.slug === "contract-ops") && (
+                      selectedFactory.slug === "home") && (
                       <div className="detail-recon-actions" data-testid="factory-relocated-actions">
                         {(selectedFactory.slug === "app-foundry" ||
                           selectedFactory.slug === "core") && (
@@ -1027,8 +1339,7 @@ export function App() {
                             </button>
                           </>
                         )}
-                        {(selectedFactory.slug === "home" ||
-                          selectedFactory.slug === "contract-ops") && (
+                        {selectedFactory.slug === "home" && (
                           <>
                             {(
                               [
@@ -1227,108 +1538,178 @@ export function App() {
 
                     {selectedFactory.slug === "contract-ops" && (() => {
                       const wave = selectedFactory.dispatch_wave;
-                      const waveTrigger = findActiveTrigger(
-                        triggers,
-                        "contract_ops_dispatch_live",
-                        "contract-ops"
-                      );
-                      const isWaveBusy =
-                        busyId === "trigger:contract_ops_dispatch_live:contract-ops";
-                      const readyCount = wave?.ready_count ?? 0;
-                      const { dealReplies, portalAssists } = partitionContractOpsCards(
+                      const { dealReplies: rawDeals, portalAssists: rawPortals } = partitionContractOpsCards(
                         selectedFactory.paste_cards
                       );
-                      const dispatchLog = selectedFactory.dispatch_log ?? [];
+                      const dealReplies = rawDeals.filter((c) => !tombstonedIds[c.id]);
+                      const portalAssists = rawPortals.filter((c) => !tombstonedIds[c.id]);
                       const funnel = state?.snapshot.contract_ops_funnel;
                       const statusStrip = computeContractOpsStatusStrip(funnel, wave, dealReplies);
-                      const funnelLeads = funnel?.leads ?? [];
-                      const minScore = funnel?.min_dispatch_score ?? 75;
-                      const activeStageMeta = funnelStage
-                        ? FUNNEL_STAGES.find((s) => s.id === funnelStage)
-                        : undefined;
-                      const filteredFunnelLeads = funnelStage
-                        ? filterFunnelLeadsByStage(funnelLeads, funnelStage, minScore)
-                        : [];
+                      const quarantinedCount = getQuarantinedCount(funnel);
+                      const scanTrigger = findActiveTrigger(triggers, "scan_contract_ops");
+                      const emailTrigger = findActiveTrigger(triggers, "check_email");
+                      const isScanBusy = busyId === "trigger:scan_contract_ops";
+                      const isEmailBusy = busyId === "trigger:check_email";
+                      const activeTab = portalAssists.length === 0 && contractOpsTab === "portals" ? "deals" : contractOpsTab;
 
                       return (
                         <div className="co-shell" data-testid="contract-ops-view">
-                          {/* Compact 4-Pill Status Strip */}
-                          <div className="co-status-strip" data-testid="contract-ops-status-strip">
-                            <div className="co-status-pill">
-                              <span className="co-status-label">Sent Today</span>
-                              <span className="co-status-val">{statusStrip.sentToday}</span>
-                            </div>
-                            <div className="co-status-pill is-hot">
-                              <span className="co-status-label">Hot Deals</span>
-                              <span className="co-status-val">{statusStrip.hotDeals}</span>
-                            </div>
-                            <div className="co-status-pill">
-                              <span className="co-status-label">Buffer</span>
-                              <span className="co-status-val">{statusStrip.buffer}</span>
-                            </div>
-                            <div className="co-status-pill">
-                              <span className="co-status-label">Next Wave</span>
-                              <span className="co-status-val">{statusStrip.nextWave}</span>
-                            </div>
+                          {/* P0.2: Single Compact Collapsible Contract Ops Bar (Collapsed by Default) */}
+                          <div className="co-drawer" data-testid="co-collapsible-bar">
+                            <button
+                              type="button"
+                              className="co-drawer-toggle"
+                              aria-expanded={coDrawerOpen}
+                              data-testid="co-drawer-toggle"
+                              onClick={() => setCoDrawerOpen((prev) => !prev)}
+                            >
+                              <div className="co-drawer-title-row">
+                                <span className="co-drawer-title">Contract Ops</span>
+                                <span className="co-drawer-pills">
+                                  {dealReplies.length} Deals · {statusStrip.buffer} Buffer · Next{" "}
+                                  {statusStrip.nextWave.replace(" PST", "")}
+                                </span>
+                              </div>
+                              <span className="co-drawer-chevron" aria-hidden="true">
+                                {coDrawerOpen ? "▾" : "▸"}
+                              </span>
+                            </button>
+
+                            {coDrawerOpen && (
+                              <div className="co-drawer-body" data-testid="co-drawer-body">
+                                <div className="co-drawer-actions">
+                                  <button
+                                    type="button"
+                                    data-testid="trigger-scan_contract_ops"
+                                    disabled={isScanBusy || Boolean(scanTrigger)}
+                                    className="co-action-card"
+                                    onClick={() => void handleTrigger("scan_contract_ops")}
+                                  >
+                                    <span className="co-action-title">
+                                      {scanTrigger
+                                        ? scanTrigger.status === "running"
+                                          ? "Scanning Leads…"
+                                          : "Scan Queued…"
+                                        : "Scan for New Leads"}
+                                    </span>
+                                    <span className="co-action-sub">
+                                      Runs live search to refill your {statusStrip.buffer} lead buffer
+                                    </span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    data-testid="trigger-check_email"
+                                    disabled={isEmailBusy || Boolean(emailTrigger)}
+                                    className="co-action-card"
+                                    onClick={() => void handleTrigger("check_email")}
+                                  >
+                                    <span className="co-action-title">
+                                      {emailTrigger
+                                        ? emailTrigger.status === "running"
+                                          ? "Checking Inbox…"
+                                          : "Check Queued…"
+                                        : "Check Inbox"}
+                                    </span>
+                                    <span className="co-action-sub">
+                                      Sweeps email now for new replies
+                                    </span>
+                                  </button>
+                                </div>
+
+                                <div className="co-funnel-grid" data-testid="co-funnel-breakdown">
+                                  <div className="co-funnel-cell">
+                                    <span className="co-funnel-num">{getFunnelStageCount(funnel, "scraped")}</span>
+                                    <span className="co-funnel-lbl">Scraped</span>
+                                  </div>
+                                  <div className="co-funnel-cell">
+                                    <span className="co-funnel-num">{quarantinedCount}</span>
+                                    <span className="co-funnel-lbl">Quarantined &lt;75</span>
+                                  </div>
+                                  <div className="co-funnel-cell">
+                                    <span className="co-funnel-num">{getFunnelStageCount(funnel, "qualified")}</span>
+                                    <span className="co-funnel-lbl">Qualified 75+</span>
+                                  </div>
+                                  <div className="co-funnel-cell">
+                                    <span className="co-funnel-num">{getFunnelStageCount(funnel, "emailed")}</span>
+                                    <span className="co-funnel-lbl">Emailed</span>
+                                  </div>
+                                  <div className="co-funnel-cell is-hot">
+                                    <span className="co-funnel-num">{getFunnelStageCount(funnel, "hot_replies")}</span>
+                                    <span className="co-funnel-lbl">Hot Replies</span>
+                                  </div>
+                                  <div className="co-funnel-cell">
+                                    <span className="co-funnel-num">{statusStrip.sentToday}</span>
+                                    <span className="co-funnel-lbl">Daily Cap</span>
+                                  </div>
+                                </div>
+                              </div>
+                            )}
                           </div>
 
-                          {/* Segmented Tabs: Deals | Portals | Funnel */}
-                          <div className="co-seg-tabs" role="tablist" aria-label="Contract Ops sections">
-                            <button
-                              type="button"
-                              role="tab"
-                              aria-selected={contractOpsTab === "deals"}
-                              data-testid="co-tab-deals"
-                              className={`co-seg-tab${contractOpsTab === "deals" ? " is-active" : ""}`}
-                              onClick={() => setContractOpsTab("deals")}
-                            >
-                              Deals ({dealReplies.length})
-                            </button>
-                            <button
-                              type="button"
-                              role="tab"
-                              aria-selected={contractOpsTab === "portals"}
-                              data-testid="co-tab-portals"
-                              className={`co-seg-tab${contractOpsTab === "portals" ? " is-active" : ""}`}
-                              onClick={() => setContractOpsTab("portals")}
-                            >
-                              Portals ({portalAssists.length})
-                            </button>
-                            <button
-                              type="button"
-                              role="tab"
-                              aria-selected={contractOpsTab === "funnel"}
-                              data-testid="co-tab-funnel"
-                              className={`co-seg-tab${contractOpsTab === "funnel" ? " is-active" : ""}`}
-                              onClick={() => setContractOpsTab("funnel")}
-                            >
-                              Funnel
-                            </button>
-                          </div>
+                          {/* P0.3: Hide tab bar when Portals == 0; show compact filter pills only when Portals > 0 */}
+                          {portalAssists.length > 0 && (
+                            <div className="co-filter-pills" role="tablist" aria-label="Contract Ops filter">
+                              <button
+                                type="button"
+                                role="tab"
+                                aria-selected={activeTab === "deals"}
+                                data-testid="co-tab-deals"
+                                className={`pill-btn${activeTab === "deals" ? " selected" : ""}`}
+                                onClick={() => setContractOpsTab("deals")}
+                              >
+                                Deals ({dealReplies.length})
+                              </button>
+                              <button
+                                type="button"
+                                role="tab"
+                                aria-selected={activeTab === "portals"}
+                                data-testid="co-tab-portals"
+                                className={`pill-btn${activeTab === "portals" ? " selected" : ""}`}
+                                onClick={() => setContractOpsTab("portals")}
+                              >
+                                Portals ({portalAssists.length})
+                              </button>
+                            </div>
+                          )}
 
-                          {/* Tab 1: Priority Deal Deck (DEAL_REPLY) */}
-                          {contractOpsTab === "deals" && (
+                          {/* P1: Living Contact Cards (DEAL_REPLY) */}
+                          {(activeTab === "deals" || portalAssists.length === 0) && (
                             <div className="co-deck" data-testid="co-deals-deck">
                               {dealReplies.length === 0 ? (
                                 <div className="item-box co-card co-empty" data-testid="co-deals-empty">
                                   <strong>No active deal replies right now</strong>
                                   <span className="muted" style={{ fontSize: 13 }}>
-                                    Tap Check Email above or inspect Portals / Funnel tabs.
+                                    Expand Contract Ops above to scan for new leads or check inbox.
                                   </span>
                                 </div>
                               ) : (
                                 dealReplies.map((card) => {
                                   const tone = resolveDealBadgeTone(card.status);
-                                  const replyText = card.guided_reply || card.paste_pitch || "";
+                                  const baseReply = card.guided_reply || card.paste_pitch || "";
+                                  const replyText = editedReplies[card.id] ?? baseReply;
                                   const isExpanded = Boolean(expandedReplyIds[card.id]);
+                                  const isHistoryOpen = Boolean(expandedHistoryIds[card.id]);
                                   const isCopied = copiedCardId === card.id;
-                                  const isHttpUrl = /^https?:\/\//i.test(card.url || "");
                                   const entityName = cleanDisplayText(card.company || card.title);
                                   const roleName = cleanDisplayText(card.role);
                                   const dealValue = cleanDisplayText(card.deal_value ?? "");
                                   const nextAction = cleanDisplayText(
                                     card.next_action || card.assist_reason || ""
                                   );
+                                  const cardChannel = String(
+                                    card.channel || (card.imap_ref ? "email" : "portal")
+                                  ).toLowerCase();
+                                  const portalHref = card.portal_url || card.url || "";
+                                  const hasPortalUrl = /^https?:\/\//i.test(portalHref);
+                                  const outboxEv = state?.deal_reply_events?.[card.id];
+                                  const sentAtIso = card.sent_at || (outboxEv?.status === "sent" ? outboxEv.sent_at : undefined);
+                                  const isSent = Boolean(sentAtIso);
+                                  const isSending = Boolean(
+                                    !isSent && (sendingCardIds[card.id] || outboxEv?.status === "queued")
+                                  );
+                                  const sentHHMM = formatSentTimeHHMM(sentAtIso);
+                                  const historyList = Array.isArray(card.history) ? card.history : [];
 
                                   return (
                                     <div
@@ -1360,405 +1741,582 @@ export function App() {
                                         </div>
                                       )}
 
-                                      {isExpanded && replyText && (
-                                        <div
-                                          className="queue-inline-text co-reply-preview"
-                                          data-testid={`reply-preview-${card.id}`}
-                                        >
-                                          {replyText}
-                                        </div>
+                                      {isExpanded && (
+                                        <textarea
+                                          className="co-reply-editor"
+                                          rows={4}
+                                          data-testid={`reply-editor-${card.id}`}
+                                          value={replyText}
+                                          onChange={(e) =>
+                                            setEditedReplies((prev) => ({
+                                              ...prev,
+                                              [card.id]: e.target.value,
+                                            }))
+                                          }
+                                        />
                                       )}
 
                                       <div className="co-actions-row">
-                                        {replyText && (
-                                          <button
-                                            type="button"
-                                            className={`pill-btn pill-primary co-btn-grow${
-                                              isCopied ? " is-copied" : ""
-                                            }`}
-                                            data-testid={`copy-reply-${card.id}`}
-                                            onClick={() =>
-                                              void handleCopyText(replyText, entityName, card.id)
-                                            }
-                                          >
-                                            {isCopied ? "✓ Copied!" : "Copy Reply"}
-                                          </button>
-                                        )}
-                                        {replyText && (
-                                          <button
-                                            type="button"
-                                            className="pill-btn"
-                                            aria-expanded={isExpanded}
-                                            data-testid={`toggle-preview-${card.id}`}
-                                            onClick={() =>
-                                              setExpandedReplyIds((prev) => ({
-                                                ...prev,
-                                                [card.id]: !prev[card.id],
-                                              }))
-                                            }
-                                          >
-                                            {isExpanded ? "Hide Reply" : "Preview"}
-                                          </button>
-                                        )}
-                                        <button
-                                          type="button"
-                                          disabled={busyId === card.id}
-                                          className="pill-btn"
-                                          data-testid={`mark-sent-${card.id}`}
-                                          onClick={() =>
-                                            void handleQueueAction(
-                                              "contract-ops",
-                                              {
-                                                id: card.id,
-                                                factory: "contract-ops",
-                                                target: card.title || entityName,
-                                                channel: "deal_reply",
-                                                apply_url: card.url,
-                                                clipboard_text: replyText,
-                                                status: card.status,
-                                              },
-                                              "Mark Sent"
-                                            )
-                                          }
-                                        >
-                                          {busyId === card.id ? "Saving…" : "Mark Sent / Done"}
-                                        </button>
-                                        {isHttpUrl && (
-                                          <a
-                                            href={card.url}
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            className="pill-btn queue-link-btn"
-                                          >
-                                            Open ↗
-                                          </a>
-                                        )}
-                                      </div>
-                                    </div>
-                                  );
-                                })
-                              )}
-                            </div>
-                          )}
-
-                          {/* Tab 2: Secondary Portal Assists (PORTAL_ASSIST) */}
-                          {contractOpsTab === "portals" && (
-                            <div className="co-deck" data-testid="co-portals-deck">
-                              {portalAssists.length === 0 ? (
-                                <div className="item-box co-card co-empty" data-testid="co-portals-empty">
-                                  <strong>No manual portal assists queued</strong>
-                                  <span className="muted" style={{ fontSize: 13 }}>
-                                    Automated ATS &amp; Email waves handle eligible leads automatically.
-                                  </span>
-                                </div>
-                              ) : (
-                                portalAssists.map((card) => {
-                                  const isHttpUrl = /^https?:\/\//i.test(card.url || "");
-                                  const isCopied = copiedCardId === card.id;
-                                  return (
-                                    <div key={card.id} className="item-box co-card">
-                                      <div className="queue-card-head">
-                                        <strong style={{ fontSize: 15 }}>
-                                          {cleanDisplayText(
-                                            card.title || `${card.company} — ${card.role}`
-                                          )}
-                                        </strong>
-                                        <span className="queue-channel-pill">
-                                          {card.score != null ? `${card.score}` : "PORTAL"}
-                                        </span>
-                                      </div>
-                                      {card.assist_reason && (
-                                        <div className="muted" style={{ fontSize: 13 }}>
-                                          {cleanDisplayText(card.assist_reason)}
-                                        </div>
-                                      )}
-                                      {card.paste_pitch && (
-                                        <div className="queue-inline-text">{card.paste_pitch}</div>
-                                      )}
-                                      <div className="co-actions-row">
-                                        {card.paste_pitch && (
-                                          <button
-                                            type="button"
-                                            className={`pill-btn pill-primary co-btn-grow${
-                                              isCopied ? " is-copied" : ""
-                                            }`}
-                                            onClick={() =>
-                                              void handleCopyText(
-                                                card.paste_pitch,
-                                                card.company,
-                                                card.id
-                                              )
-                                            }
-                                          >
-                                            {isCopied ? "✓ Copied!" : "Copy Pitch"}
-                                          </button>
-                                        )}
-                                        {isHttpUrl && (
-                                          <a
-                                            href={card.url}
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            className="pill-btn queue-link-btn"
-                                          >
-                                            Open Link
-                                          </a>
-                                        )}
-                                        <button
-                                          type="button"
-                                          disabled={busyId === card.id}
-                                          className="pill-btn"
-                                          onClick={() =>
-                                            void handleQueueAction(
-                                              "contract-ops",
-                                              {
-                                                id: card.id,
-                                                factory: "contract-ops",
-                                                target: card.title,
-                                                channel: "portal",
-                                                apply_url: card.url,
-                                                clipboard_text: card.paste_pitch,
-                                                status: card.status,
-                                              },
-                                              "Mark Applied"
-                                            )
-                                          }
-                                        >
-                                          Mark Applied
-                                        </button>
-                                      </div>
-                                    </div>
-                                  );
-                                })
-                              )}
-                            </div>
-                          )}
-
-                          {/* Tab 3: Funnel Breakdown + Dispatch Wave + Recent Dispatches */}
-                          {contractOpsTab === "funnel" && (
-                            <div className="co-deck" data-testid="co-funnel-deck">
-                              <div className="item-box co-card" data-testid="contract-ops-funnel-card">
-                                <div className="queue-card-head">
-                                  <strong style={{ fontSize: 14 }}>Contract-Ops Pipeline</strong>
-                                  <span
-                                    className="queue-channel-pill"
-                                    data-testid="contract-ops-daily-cap"
-                                  >
-                                    Daily Cap {statusStrip.sentToday}
-                                  </span>
-                                </div>
-                                {funnel ? (
-                                  <>
-                                    <div className="funnel-stage-grid">
-                                      {FUNNEL_STAGES.map((stage) => {
-                                        const count = getFunnelStageCount(funnel, stage.id);
-                                        const isActive = funnelStage === stage.id;
-                                        return (
-                                          <button
-                                            key={stage.id}
-                                            type="button"
-                                            data-testid={`funnel-stage-${stage.id}`}
-                                            aria-pressed={isActive}
-                                            className={`funnel-stage-btn${isActive ? " is-active" : ""}`}
-                                            onClick={() =>
-                                              setFunnelStage((prev) =>
-                                                prev === stage.id ? null : stage.id
-                                              )
-                                            }
-                                          >
-                                            <span className="funnel-stage-count">{count}</span>
-                                            <span className="funnel-stage-label">{stage.label}</span>
-                                          </button>
-                                        );
-                                      })}
-                                    </div>
-                                    {funnelStage && activeStageMeta && (
-                                      <div
-                                        className="funnel-drawer"
-                                        data-testid="contract-ops-funnel-drawer"
-                                      >
-                                        <div className="funnel-drawer-head">
-                                          <strong style={{ fontSize: 13 }}>
-                                            {activeStageMeta.label} ({filteredFunnelLeads.length})
-                                          </strong>
-                                          <button
-                                            type="button"
-                                            className="ghost-btn"
-                                            data-testid="funnel-drawer-close"
-                                            onClick={() => setFunnelStage(null)}
-                                          >
-                                            Close
-                                          </button>
-                                        </div>
-                                        {filteredFunnelLeads.length === 0 ? (
-                                          <div className="muted" style={{ fontSize: 12 }}>
-                                            No leads in {activeStageMeta.label} yet.
-                                          </div>
-                                        ) : (
-                                          <div className="funnel-lead-list">
-                                            {filteredFunnelLeads.map((lead) => {
-                                              const href = resolveLeadHref(lead);
-                                              return (
-                                                <div
-                                                  key={`${lead.id}-${lead.company}-${lead.role}`}
-                                                  className="funnel-lead-row"
-                                                  data-testid="funnel-lead-row"
+                                        {cardChannel === "email" ? (
+                                          <>
+                                            {isSent ? (
+                                              <span
+                                                className="co-sent-pill"
+                                                data-testid={`sent-pill-${card.id}`}
+                                              >
+                                                ✓ Sent{sentHHMM ? ` ${sentHHMM}` : ""}
+                                              </span>
+                                            ) : isSending ? (
+                                              <button
+                                                type="button"
+                                                disabled
+                                                className="pill-btn co-btn-grow co-sending-btn"
+                                                data-testid={`sending-btn-${card.id}`}
+                                              >
+                                                Sending...
+                                              </button>
+                                            ) : confirmSendId === card.id ? (
+                                              <>
+                                                <button
+                                                  type="button"
+                                                  className="pill-btn pill-primary co-btn-grow"
+                                                  data-testid={`confirm-send-${card.id}`}
+                                                  onClick={() => void handleSendDealReply(card)}
                                                 >
-                                                  <div className="queue-card-head">
-                                                    <strong style={{ fontSize: 13 }}>
-                                                      {cleanFunnelText(lead.company) || "Unknown"}
-                                                    </strong>
-                                                    <div className="funnel-lead-badges">
-                                                      <span className="queue-channel-pill">
-                                                        {lead.score !== null &&
-                                                        lead.score !== undefined
-                                                          ? `${Math.round(lead.score)}`
-                                                          : "—"}
-                                                      </span>
-                                                      <span className="prompt-status-pill">
-                                                        {lead.status || "QUEUED"}
-                                                      </span>
-                                                    </div>
-                                                  </div>
-                                                  <div style={{ fontSize: 12 }}>
-                                                    {cleanFunnelText(lead.role)}
-                                                  </div>
-                                                  <div className="muted" style={{ fontSize: 11 }}>
-                                                    {cleanFunnelText(lead.channel)}
-                                                  </div>
-                                                  {cleanFunnelText(lead.reply_status) && (
-                                                    <div style={{ fontSize: 11, color: "#93c5fd" }}>
-                                                      {cleanFunnelText(lead.reply_status)}
-                                                    </div>
-                                                  )}
-                                                  <div className="funnel-lead-foot">
-                                                    <span className="muted" style={{ fontSize: 11 }}>
-                                                      {lead.submitted_at
-                                                        ? `Sent ${lead.submitted_at}`
-                                                        : "Queued"}
-                                                      {lead.last_followup_at
-                                                        ? ` · Follow-up ${lead.last_followup_at}`
-                                                        : ""}
+                                                  Confirm Send
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  className="pill-btn"
+                                                  onClick={() => setConfirmSendId(null)}
+                                                >
+                                                  Cancel
+                                                </button>
+                                              </>
+                                            ) : (
+                                              <button
+                                                type="button"
+                                                className="pill-btn pill-primary co-btn-grow"
+                                                data-testid={`send-email-${card.id}`}
+                                                onClick={() => setConfirmSendId(card.id)}
+                                              >
+                                                Send Email
+                                              </button>
+                                            )}
+                                            <button
+                                              type="button"
+                                              className="pill-btn"
+                                              aria-expanded={isExpanded}
+                                              data-testid={`toggle-preview-${card.id}`}
+                                              onClick={() =>
+                                                setExpandedReplyIds((prev) => ({
+                                                  ...prev,
+                                                  [card.id]: !prev[card.id],
+                                                }))
+                                              }
+                                            >
+                                              {isExpanded ? "Hide Draft" : "Edit / Preview"}
+                                            </button>
+                                            {replyText && (
+                                              <button
+                                                type="button"
+                                                className={`pill-btn${isCopied ? " is-copied" : ""}`}
+                                                data-testid={`copy-reply-${card.id}`}
+                                                onClick={() =>
+                                                  void handleCopyText(replyText, entityName, card.id)
+                                                }
+                                              >
+                                                {isCopied ? "✓ Copied" : "Copy"}
+                                              </button>
+                                            )}
+                                          </>
+                                        ) : (
+                                          <>
+                                            <button
+                                              type="button"
+                                              className="pill-btn pill-primary co-btn-grow"
+                                              data-testid={`open-portal-${card.id}`}
+                                              onClick={() => {
+                                                if (replyText) {
+                                                  void handleCopyText(replyText, entityName, card.id);
+                                                }
+                                                if (hasPortalUrl) {
+                                                  window.open(portalHref, "_blank", "noopener,noreferrer");
+                                                }
+                                              }}
+                                            >
+                                              Open Portal &amp; Copy
+                                            </button>
+                                            <button
+                                              type="button"
+                                              className="pill-btn"
+                                              aria-expanded={isExpanded}
+                                              data-testid={`toggle-preview-${card.id}`}
+                                              onClick={() =>
+                                                setExpandedReplyIds((prev) => ({
+                                                  ...prev,
+                                                  [card.id]: !prev[card.id],
+                                                }))
+                                              }
+                                            >
+                                              {isExpanded ? "Hide Draft" : "Edit / Preview"}
+                                            </button>
+                                          </>
+                                        )}
+
+                                        <button
+                                          type="button"
+                                          disabled={busyId === card.id}
+                                          className="pill-btn"
+                                          data-testid={`snooze-card-${card.id}`}
+                                          onClick={() => void handleDismissCard(card, "Snooze 3d")}
+                                        >
+                                          Snooze 3d
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={busyId === card.id}
+                                          className="pill-btn"
+                                          data-testid={`done-card-${card.id}`}
+                                          onClick={() => void handleDismissCard(card, "Done")}
+                                        >
+                                          Done
+                                        </button>
+                                      </div>
+
+                                      {/* Expandable Bottom History (N) Accordion */}
+                                      <div className="co-history-wrap">
+                                        <button
+                                          type="button"
+                                          className="co-history-toggle"
+                                          aria-expanded={isHistoryOpen}
+                                          data-testid={`history-toggle-${card.id}`}
+                                          onClick={() =>
+                                            setExpandedHistoryIds((prev) => ({
+                                              ...prev,
+                                              [card.id]: !prev[card.id],
+                                            }))
+                                          }
+                                        >
+                                          <span>History ({historyList.length})</span>
+                                          <span aria-hidden="true">{isHistoryOpen ? "▾" : "▸"}</span>
+                                        </button>
+                                        {isHistoryOpen && (
+                                          <div
+                                            className="co-history-list"
+                                            data-testid={`history-list-${card.id}`}
+                                          >
+                                            {historyList.length === 0 ? (
+                                              <div className="muted" style={{ fontSize: 12 }}>
+                                                No touchpoints logged yet.
+                                              </div>
+                                            ) : (
+                                              historyList.map((entry, idx) => (
+                                                <div key={idx} className="co-history-row">
+                                                  <div className="co-history-meta">
+                                                    <span
+                                                      className={`co-history-dir ${
+                                                        entry.direction.toLowerCase() === "inbound"
+                                                          ? "is-in"
+                                                          : "is-out"
+                                                      }`}
+                                                    >
+                                                      {entry.direction}
                                                     </span>
-                                                    {href && (
-                                                      <a
-                                                        href={href}
-                                                        target="_blank"
-                                                        rel="noopener noreferrer"
-                                                        className="funnel-ext-link"
-                                                      >
-                                                        Open ↗
-                                                      </a>
-                                                    )}
+                                                    <span className="muted" style={{ fontSize: 11 }}>
+                                                      {entry.channel} · {entry.timestamp}
+                                                    </span>
+                                                  </div>
+                                                  <div className="co-history-summary">
+                                                    {cleanDisplayText(entry.summary)}
                                                   </div>
                                                 </div>
-                                              );
-                                            })}
+                                              ))
+                                            )}
                                           </div>
                                         )}
                                       </div>
-                                    )}
-                                  </>
-                                ) : (
-                                  <div className="muted" style={{ fontSize: 12 }}>
-                                    Funnel telemetry pending next pocket_sync heartbeat.
-                                  </div>
-                                )}
-                              </div>
-
-                              <div className="item-box co-card" data-testid="contract-ops-dispatch-wave">
-                                <div className="queue-card-head">
-                                  <strong style={{ fontSize: 14 }}>Dispatch Wave</strong>
-                                  <span className="queue-channel-pill">
-                                    {wave
-                                      ? `${wave.email_direct_count} EMAIL · ${wave.ats_count} ATS`
-                                      : "No queue"}
-                                  </span>
-                                </div>
-                                <div className="muted" style={{ fontSize: 12 }}>
-                                  {wave
-                                    ? `${wave.queue_file} · ${readyCount} automated target(s) ready`
-                                    : "Run dispatch_router.py to stage EMAIL_DIRECT / ATS targets."}
-                                </div>
-                                <div className="pill-row">
-                                  {waveTrigger ? (
-                                    <button
-                                      type="button"
-                                      disabled
-                                      className={`pill-btn recon-btn is-${waveTrigger.status}`}
-                                      data-testid="fire-wave-btn"
-                                    >
-                                      <span className="recon-dot" aria-hidden="true" />
-                                      {waveTrigger.status === "running"
-                                        ? "Wave Running…"
-                                        : "Wave Queued…"}
-                                    </button>
-                                  ) : !armedWaveDispatch ? (
-                                    <button
-                                      type="button"
-                                      disabled={isWaveBusy || readyCount === 0}
-                                      className="pill-btn pill-primary"
-                                      data-testid="fire-wave-arm-btn"
-                                      onClick={() => setArmedWaveDispatch(true)}
-                                    >
-                                      Fire Approved Dispatch Wave ({readyCount})
-                                    </button>
-                                  ) : (
-                                    <>
-                                      <button
-                                        type="button"
-                                        disabled={isWaveBusy}
-                                        className="pill-btn pill-primary"
-                                        data-testid="fire-wave-confirm-btn"
-                                        onClick={() => {
-                                          setArmedWaveDispatch(false);
-                                          void handleTrigger(
-                                            "contract_ops_dispatch_live",
-                                            "contract-ops"
-                                          );
-                                        }}
-                                      >
-                                        Tap Again to Confirm Fire ({readyCount})
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className="pill-btn"
-                                        onClick={() => setArmedWaveDispatch(false)}
-                                      >
-                                        Cancel
-                                      </button>
-                                    </>
-                                  )}
-                                </div>
-                              </div>
-
-                              {dispatchLog.length > 0 && (
-                                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                                  <div className="section-label" style={{ margin: 0 }}>
-                                    Recent Dispatches ({dispatchLog.length})
-                                  </div>
-                                  {dispatchLog.slice(0, 12).map((entry) => (
-                                    <div key={entry.id} className="item-box co-card">
-                                      <div className="queue-card-head">
-                                        <strong style={{ fontSize: 13 }}>{entry.company}</strong>
-                                        <span className="queue-channel-pill">{entry.channel}</span>
-                                      </div>
-                                      <div className="muted" style={{ fontSize: 12 }}>
-                                        {entry.role}
-                                      </div>
-                                      <div className="muted" style={{ fontSize: 11 }}>
-                                        {entry.timestamp}
-                                      </div>
                                     </div>
-                                  ))}
-                                </div>
+                                  );
+                                })
                               )}
+                            </div>
+                          )}
+
+                          {/* Secondary Portal Assists (PORTAL_ASSIST) when Portals > 0 */}
+                          {activeTab === "portals" && portalAssists.length > 0 && (
+                            <div className="co-deck" data-testid="co-portals-deck">
+                              {portalAssists.map((card) => {
+                                const portalHref = card.portal_url || card.url || "";
+                                const isHttpUrl = /^https?:\/\//i.test(portalHref);
+                                return (
+                                  <div key={card.id} className="item-box co-card" data-testid={`portal-card-${card.id}`}>
+                                    <div className="queue-card-head">
+                                      <strong style={{ fontSize: 15 }}>
+                                        {cleanDisplayText(
+                                          card.title || `${card.company} — ${card.role}`
+                                        )}
+                                      </strong>
+                                      <span className="queue-channel-pill">
+                                        {card.score != null ? `${card.score}` : "PORTAL"}
+                                      </span>
+                                    </div>
+                                    {card.assist_reason && (
+                                      <div className="muted" style={{ fontSize: 13 }}>
+                                        {cleanDisplayText(card.assist_reason)}
+                                      </div>
+                                    )}
+                                    <div className="co-actions-row">
+                                      {isHttpUrl && (
+                                        <button
+                                          type="button"
+                                          className="pill-btn pill-primary co-btn-grow"
+                                          onClick={() => {
+                                            if (card.paste_pitch) {
+                                              void handleCopyText(card.paste_pitch, card.company || card.title, card.id);
+                                            }
+                                            window.open(portalHref, "_blank", "noopener,noreferrer");
+                                          }}
+                                        >
+                                          Open Portal &amp; Copy
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        disabled={busyId === card.id}
+                                        className="pill-btn"
+                                        onClick={() => void handleDismissCard(card, "Snooze 3d")}
+                                      >
+                                        Snooze 3d
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={busyId === card.id}
+                                        className="pill-btn"
+                                        onClick={() => void handleDismissCard(card, "Mark Sent / Done")}
+                                      >
+                                        Mark Sent / Done
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
                             </div>
                           )}
                         </div>
                       );
                     })()}
 
-                    {pendingQueue.length > 0 && (
+                    {selectedFactory.slug === "studio" && (() => {
+                      const studioTargets = [...(state?.snapshot.studio_field_ops ?? [])].sort(
+                        (a, b) => Number(a.priority ?? 999) - Number(b.priority ?? 999)
+                      );
+                      const openFieldCount = countOpenFieldOpsTargets(studioTargets);
+                      const auditTrigger = findActiveTrigger(triggers, "audit_factory", "studio");
+                      const isAuditBusy = busyId === "trigger:audit_factory:studio";
+                      const filteredTargets =
+                        fieldOpsFilter === "all"
+                          ? studioTargets
+                          : studioTargets.filter(
+                              (t) => normalizeFieldOpsStatus(t.status) === fieldOpsFilter
+                            );
+
+                      if (studioSubApp === "field-ops") {
+                        return (
+                          <div className="studio-field-ops" data-testid="studio-field-ops">
+                            <div className="studio-subapp-header">
+                              <div>
+                                <div className="section-label" style={{ margin: 0 }}>
+                                  Field Ops · North Idaho &amp; Spokane ({studioTargets.length} shops)
+                                </div>
+                                <div className="muted" style={{ fontSize: 12 }}>
+                                  {openFieldCount} open (To Visit / Follow Up)
+                                </div>
+                              </div>
+                            </div>
+                            <div className="field-ops-filter-bar" role="tablist" aria-label="Filter Field Ops">
+                              <button
+                                type="button"
+                                role="tab"
+                                aria-selected={fieldOpsFilter === "all"}
+                                className={`pill-btn field-filter-pill ${fieldOpsFilter === "all" ? "selected" : ""}`}
+                                onClick={() => setFieldOpsFilter("all")}
+                              >
+                                All ({studioTargets.length})
+                              </button>
+                              {FIELD_OPS_STATUS_OPTIONS.map((opt) => {
+                                const count = studioTargets.filter(
+                                  (t) => normalizeFieldOpsStatus(t.status) === opt.value
+                                ).length;
+                                return (
+                                  <button
+                                    key={opt.value}
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={fieldOpsFilter === opt.value}
+                                    className={`pill-btn field-filter-pill ${fieldOpsFilter === opt.value ? "selected" : ""}`}
+                                    onClick={() => setFieldOpsFilter(opt.value)}
+                                  >
+                                    {opt.label} ({count})
+                                  </button>
+                                );
+                              })}
+                            </div>
+
+                            {filteredTargets.length === 0 ? (
+                              <div className="item-box muted">
+                                No shops match this filter.
+                              </div>
+                            ) : (
+                              <div className="field-ops-list">
+                                {filteredTargets.map((target) => {
+                                  const isExpanded = expandedShopSlug === target.slug;
+                                  const canonicalStatus = normalizeFieldOpsStatus(target.status);
+                                  const draftStatus = fieldStatusDrafts[target.slug] ?? canonicalStatus;
+                                  const draftNote = fieldNoteDrafts[target.slug] ?? "";
+                                  const telHref = extractTelHref(target.phone);
+                                  const mapsUrl = buildAppleMapsUrl(target.address);
+                                  const notesList = target.notes ?? [];
+                                  const isListening = listeningShopSlug === target.slug;
+                                  const isSaving = busyId === `field-note:${target.slug}`;
+
+                                  return (
+                                    <div
+                                      key={target.slug}
+                                      className={`item-box field-shop-card ${isExpanded ? "is-expanded" : ""}`}
+                                      data-testid={`field-shop-${target.slug}`}
+                                    >
+                                      <button
+                                        type="button"
+                                        className="field-shop-header-btn"
+                                        aria-expanded={isExpanded}
+                                        onClick={() =>
+                                          setExpandedShopSlug(isExpanded ? null : target.slug)
+                                        }
+                                      >
+                                        <div className="field-shop-head-left">
+                                          <span className="field-priority-pill">
+                                            P{target.priority}
+                                          </span>
+                                          <div className="field-shop-title-wrap">
+                                            <span className="field-shop-name">{target.shop_name}</span>
+                                            <span className="field-shop-city">{target.city}</span>
+                                          </div>
+                                        </div>
+                                        <div className="field-shop-head-right">
+                                          <span className={`field-status-pill status-${canonicalStatus}`}>
+                                            {fieldOpsStatusLabel(target.status)}
+                                          </span>
+                                          <span className="field-chevron" aria-hidden="true">
+                                            {isExpanded ? "▾" : "▸"}
+                                          </span>
+                                        </div>
+                                      </button>
+
+                                      {isExpanded && (
+                                        <div className="field-shop-body">
+                                          <div className="field-pitch-box">
+                                            {target.pitch_hook}
+                                          </div>
+
+                                          <div className="field-details-grid">
+                                            <div><strong>Address:</strong> {target.address}</div>
+                                            {target.hours_note && (
+                                              <div><strong>Hours:</strong> {target.hours_note}</div>
+                                            )}
+                                            {target.category && (
+                                              <div><strong>Category:</strong> {target.category}</div>
+                                            )}
+                                            {target.buyer_contact && (
+                                              <div><strong>Buyer:</strong> {target.buyer_contact}</div>
+                                            )}
+                                          </div>
+
+                                          <div className="field-quick-links">
+                                            <a
+                                              href={mapsUrl}
+                                              target="_blank"
+                                              rel="noopener noreferrer"
+                                              className="pill-btn field-action-link"
+                                            >
+                                              📍 Maps
+                                            </a>
+                                            {telHref && (
+                                              <a
+                                                href={telHref}
+                                                className="pill-btn field-action-link"
+                                              >
+                                                📞 Call
+                                              </a>
+                                            )}
+                                          </div>
+
+                                          <div className="field-status-selector">
+                                            <div className="section-label" style={{ margin: 0 }}>
+                                              Visit Status
+                                            </div>
+                                            <div className="pill-row">
+                                              {FIELD_OPS_STATUS_OPTIONS.map((opt) => (
+                                                <button
+                                                  key={opt.value}
+                                                  type="button"
+                                                  className={`pill-btn field-status-choice ${
+                                                    draftStatus === opt.value ? "selected" : ""
+                                                  }`}
+                                                  onClick={() =>
+                                                    setFieldStatusDrafts((prev) => ({
+                                                      ...prev,
+                                                      [target.slug]: opt.value,
+                                                    }))
+                                                  }
+                                                >
+                                                  {opt.label}
+                                                </button>
+                                              ))}
+                                            </div>
+                                          </div>
+
+                                          {notesList.length > 0 && (
+                                            <div className="field-notes-history">
+                                              <div className="section-label" style={{ margin: 0 }}>
+                                                Saved Notes ({notesList.length})
+                                              </div>
+                                              {notesList.map((n) => (
+                                                <div key={n.id} className="field-note-entry">
+                                                  <div className="field-note-meta">
+                                                    <span className={`field-status-pill status-${normalizeFieldOpsStatus(n.status)}`}>
+                                                      {fieldOpsStatusLabel(n.status)}
+                                                    </span>
+                                                    <span className="field-note-time">
+                                                      {new Date(n.created_at).toLocaleString([], {
+                                                        month: "short",
+                                                        day: "numeric",
+                                                        hour: "numeric",
+                                                        minute: "2-digit",
+                                                      })}
+                                                    </span>
+                                                  </div>
+                                                  {n.note && (
+                                                    <div className="field-note-text">{n.note}</div>
+                                                  )}
+                                                </div>
+                                              ))}
+                                            </div>
+                                          )}
+
+                                          <div className="field-note-composer">
+                                            <textarea
+                                              className="field-note-textarea"
+                                              rows={2}
+                                              placeholder="Add visit note, buyer name, follow-up…"
+                                              value={draftNote}
+                                              onChange={(e) => {
+                                                const val = e.target.value;
+                                                setFieldNoteDrafts((prev) => ({
+                                                  ...prev,
+                                                  [target.slug]: val,
+                                                }));
+                                                e.target.style.height = "auto";
+                                                e.target.style.height = `${Math.min(e.target.scrollHeight, 160)}px`;
+                                              }}
+                                            />
+                                            <div className="field-composer-actions">
+                                              <button
+                                                type="button"
+                                                className={`field-mic-btn ${isListening ? "is-listening" : ""}`}
+                                                aria-label={isListening ? "Stop voice dictation" : "Start voice dictation"}
+                                                disabled={!speechSupported}
+                                                title={
+                                                  speechSupported
+                                                    ? "Dictate field note"
+                                                    : "Tip: tap the mic key on your iOS keyboard"
+                                                }
+                                                onClick={() => handleToggleDictation(target.slug)}
+                                              >
+                                                <span>🎙️</span>
+                                                {isListening && <span className="mic-pulse-label">Listening…</span>}
+                                              </button>
+                                              <button
+                                                type="button"
+                                                className="primary-btn field-save-btn"
+                                                disabled={isSaving}
+                                                onClick={() => void handleSaveFieldNote(target)}
+                                              >
+                                                {isSaving ? "Saving…" : "Save Note / Update"}
+                                              </button>
+                                            </div>
+                                            {!speechSupported && (
+                                              <div className="muted" style={{ fontSize: 12 }}>
+                                                Tip: tap the mic key on your iOS keyboard
+                                              </div>
+                                            )}
+                                          </div>
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div className="studio-subapp-section" data-testid="studio-subapp-grid">
+                          <div className="studio-subapp-grid">
+                            <button
+                              type="button"
+                              className="iphone-tile studio-subapp-tile"
+                              data-testid="studio-tile-field-ops"
+                              onClick={() => setStudioSubApp("field-ops")}
+                            >
+                              <div className="iphone-app-icon">
+                                <span className="iphone-emoji" aria-hidden="true">📍</span>
+                                {openFieldCount > 0 && (
+                                  <span className="ios-badge" aria-label={`${openFieldCount} open targets`}>
+                                    {openFieldCount}
+                                  </span>
+                                )}
+                              </div>
+                              <span className="iphone-tile-name">Field Ops</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              className={`iphone-tile studio-subapp-tile ${
+                                auditTrigger ? `is-${auditTrigger.status}` : ""
+                              }`}
+                              data-testid="studio-tile-audit"
+                              disabled={isAuditBusy || Boolean(auditTrigger)}
+                              onClick={() => void handleTrigger("audit_factory", "studio")}
+                            >
+                              <div className="iphone-app-icon">
+                                <span className="iphone-emoji" aria-hidden="true">🩺</span>
+                              </div>
+                              <span className="iphone-tile-name">
+                                {auditTrigger
+                                  ? auditTrigger.status === "running"
+                                    ? "Auditing…"
+                                    : "Queued…"
+                                  : "Audit Studio"}
+                              </span>
+                            </button>
+                          </div>
+
+                          <div className="studio-bridge-row">
+                            <span
+                              className={`freshness-pill ${freshness.stale ? "is-stale" : ""}`}
+                              data-testid="studio-mac-bridge"
+                            >
+                              Mac bridge: {freshness.label}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {pendingQueue.length > 0 && selectedFactory.slug !== "studio" && (
                       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                         <div className="section-label" style={{ margin: 0 }}>
                           Approval &amp; Action Pill Queue ({pendingQueue.length} pending)
@@ -1833,75 +2391,114 @@ export function App() {
                       </div>
                     )}
 
-                    {selectedFactory.blockers.length > 0 && (
-                      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                        <div className="section-label" style={{ margin: 0 }}>
-                          One-Tap Decisions ({remainingBlockers(selectedFactory)} open)
-                        </div>
-                        {selectedFactory.blockers.map((b) => {
-                          const chosen = decisions[b.id]?.choice;
-                          return (
-                            <div key={b.id} className="item-box">
-                              <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                                <strong style={{ fontSize: 14 }}>{cleanDisplayText(b.title)}</strong>
-                                {chosen && <span className="ok-tag">✓ {chosen}</span>}
+                    {selectedFactory.slug !== "contract-ops" && (() => {
+                      const isDismissed = (id: string) => {
+                        const c = (tombstonedIds[id] || decisions[id]?.choice || "").toLowerCase();
+                        return c === "done" || c === "snooze 3d" || c === "skip";
+                      };
+                      const realBlockers = selectedFactory.blockers.filter(
+                        (b) =>
+                          b.kind !== "next_up" &&
+                          b.kind !== "active_lease" &&
+                          b.kind !== "dirty_worktree" &&
+                          b.lane !== "in_flight" &&
+                          !isDismissed(b.id)
+                      );
+                      const nextUpItems = selectedFactory.blockers.filter(
+                        (b) => b.kind === "next_up"
+                      );
+                      return (
+                        <>
+                          {realBlockers.length > 0 && (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                              <div className="section-label" style={{ margin: 0 }}>
+                                One-Tap Decisions ({remainingBlockers(selectedFactory)} open)
                               </div>
-                              <div className="muted">{cleanDisplayText(b.detail)}</div>
-                              {b.options.length > 0 && (
-                                <div className="pill-row">
-                                  {b.options.map((opt) => (
-                                    <button
-                                      key={opt}
-                                      type="button"
-                                      disabled={busyId === b.id}
-                                      className={`pill-btn ${chosen === opt ? "selected" : ""}`}
-                                      onClick={() =>
-                                        void handleDecision(b.id, selectedFactory.slug, b.title, opt)
-                                      }
-                                    >
-                                      {opt}
-                                    </button>
-                                  ))}
-                                </div>
-                              )}
+                              {realBlockers.map((b) => {
+                                const chosen = decisions[b.id]?.choice;
+                                return (
+                                  <div key={b.id} className="item-box">
+                                    <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                                      <strong style={{ fontSize: 14 }}>{cleanDisplayText(b.title)}</strong>
+                                      {chosen && <span className="ok-tag">✓ {chosen}</span>}
+                                    </div>
+                                    <div className="muted">{cleanDisplayText(b.detail)}</div>
+                                    {b.options.length > 0 && (
+                                      <div className="pill-row">
+                                        {b.options.map((opt) => (
+                                          <button
+                                            key={opt}
+                                            type="button"
+                                            disabled={busyId === b.id}
+                                            className={`pill-btn ${chosen === opt ? "selected" : ""}`}
+                                            onClick={() =>
+                                              void handleDecision(b.id, selectedFactory.slug, b.title, opt)
+                                            }
+                                          >
+                                            {opt}
+                                          </button>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
                             </div>
-                          );
-                        })}
+                          )}
+
+                          {nextUpItems.length > 0 && (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                              <div className="section-label" style={{ margin: 0 }}>
+                                Next Up ({nextUpItems.length})
+                              </div>
+                              {nextUpItems.map((m) => (
+                                <div key={m.id} className="item-box">
+                                  <strong style={{ fontSize: 14 }}>{cleanDisplayText(m.title)}</strong>
+                                  <div className="muted">{cleanDisplayText(m.detail)}</div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
+
+                    {selectedFactory.slug !== "contract-ops" && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                        <div className="section-label" style={{ margin: 0 }}>
+                          Factory News Feed ({selectedFactory.news.length} stories · tap to drill down)
+                        </div>
+                        {selectedFactory.news.length === 0 ? (
+                          <div className="muted">No recent stories logged yet.</div>
+                        ) : (
+                          selectedFactory.news.map((story) => {
+                            const open = expandedNewsId === story.id;
+                            return (
+                              <div key={story.id} className="news-row">
+                                <button
+                                  type="button"
+                                  className="news-btn"
+                                  onClick={() => setExpandedNewsId(open ? null : story.id)}
+                                >
+                                  <div className="news-meta">
+                                    <span>{story.date || "Recent"}</span>
+                                    <span>·</span>
+                                    <span>{story.kind === "milestone" ? "Milestone" : "Update"}</span>
+                                  </div>
+                                  <div style={{ fontWeight: 600, fontSize: 14 }}>{cleanDisplayText(story.headline)}</div>
+                                </button>
+                                {open && <div className="news-detail">{cleanDisplayText(story.detail)}</div>}
+                              </div>
+                            );
+                          })
+                        )}
                       </div>
                     )}
-
-                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      <div className="section-label" style={{ margin: 0 }}>
-                        Factory News Feed ({selectedFactory.news.length} stories · tap to drill down)
-                      </div>
-                      {selectedFactory.news.length === 0 ? (
-                        <div className="muted">No recent stories logged yet.</div>
-                      ) : (
-                        selectedFactory.news.map((story) => {
-                          const open = expandedNewsId === story.id;
-                          return (
-                            <div key={story.id} className="news-row">
-                              <button
-                                type="button"
-                                className="news-btn"
-                                onClick={() => setExpandedNewsId(open ? null : story.id)}
-                              >
-                                <div className="news-meta">
-                                  <span>{story.date || "Recent"}</span>
-                                  <span>·</span>
-                                  <span>{story.kind === "milestone" ? "Milestone" : "Update"}</span>
-                                </div>
-                                <div style={{ fontWeight: 600, fontSize: 14 }}>{cleanDisplayText(story.headline)}</div>
-                              </button>
-                              {open && <div className="news-detail">{cleanDisplayText(story.detail)}</div>}
-                            </div>
-                          );
-                        })
-                      )}
-                    </div>
-                    {(selectedFactory.slug === "home" ||
-                      selectedFactory.slug === "contract-ops") &&
-                      (state?.snapshot.bulletin ?? []).length > 0 && (
+                    {selectedFactory.slug === "home" &&
+                      (state?.snapshot.bulletin ?? []).filter((item) => {
+                        const c = (tombstonedIds[item.id] || decisions[item.id]?.choice || "").toLowerCase();
+                        return c !== "done" && c !== "snooze 3d" && c !== "skip";
+                      }).length > 0 && (
                         <div
                           style={{ display: "flex", flexDirection: "column", gap: 8 }}
                           data-testid="relocated-inbox-bulletin"
@@ -1909,7 +2506,12 @@ export function App() {
                           <div className="section-label" style={{ margin: 0 }}>
                             Inbox Bulletin Highlights ({state.snapshot.bulletin.length})
                           </div>
-                          {state.snapshot.bulletin.map((item) => {
+                          {state.snapshot.bulletin
+                            .filter((item) => {
+                              const c = (tombstonedIds[item.id] || decisions[item.id]?.choice || "").toLowerCase();
+                              return c !== "done" && c !== "snooze 3d" && c !== "skip";
+                            })
+                            .map((item) => {
                             const chosen = decisions[item.id]?.choice;
                             return (
                               <div key={item.id} className="item-box">
@@ -2101,13 +2703,14 @@ export function App() {
       <nav className="bottom-nav">
         <button
           type="button"
-          className={`nav-btn ${tab === "board" ? "active" : ""}`}
+          className={`nav-btn nav-btn-home ${tab === "board" ? "active" : ""}`}
+          data-testid="nav-home"
           onClick={() => {
             setTab("board");
             setFocusedSlug(null);
           }}
         >
-          Board
+          Home
         </button>
         <button
           type="button"

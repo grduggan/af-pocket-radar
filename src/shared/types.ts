@@ -23,6 +23,13 @@ export interface NewsStory {
   updated_at?: string;
 }
 
+export interface CardHistoryEntry {
+  timestamp: string;
+  direction: "Inbound" | "Outbound" | string;
+  channel: string;
+  summary: string;
+}
+
 export interface PasteCard {
   id: string;
   card_type?: "DEAL_REPLY" | "PORTAL_ASSIST" | string;
@@ -36,10 +43,26 @@ export interface PasteCard {
   paste_pitch: string;
   resume_pdf?: string;
   status: string;
+  channel?: "email" | "portal" | string;
+  portal_url?: string;
+  history?: CardHistoryEntry[];
+  sent_at?: string;
   deal_value?: string;
   next_action?: string;
   guided_reply?: string;
   imap_ref?: string;
+}
+
+export interface DealReplyOutboxEvent {
+  action_id: string;
+  type: "SEND_DEAL_REPLY";
+  card_id: string;
+  imap_ref: string;
+  edited_body: string;
+  status: "queued" | "sent" | "failed";
+  created_at: string;
+  sent_at?: string;
+  error?: string;
 }
 
 export interface DispatchLogEntry {
@@ -201,6 +224,30 @@ export interface QueuedPrompt {
   created_at: string;
 }
 
+export interface StudioFieldNote {
+  id: string;
+  target_slug: string;
+  status: string;
+  note: string;
+  created_at: string;
+  synced?: boolean;
+}
+
+export interface StudioFieldOpsTarget {
+  slug: string;
+  shop_name: string;
+  city: string;
+  address: string;
+  phone?: string;
+  hours_note?: string;
+  category?: string;
+  priority: number;
+  pitch_hook: string;
+  buyer_contact?: string;
+  status: string;
+  notes?: StudioFieldNote[];
+}
+
 export interface PocketSnapshot {
   schema_version: string;
   generated_at: string;
@@ -220,6 +267,7 @@ export interface PocketSnapshot {
   queues?: Record<string, OutboxQueueItem[]>;
   last_run?: LastRunRecord;
   contract_ops_funnel?: ContractOpsFunnel;
+  studio_field_ops?: StudioFieldOpsTarget[];
 }
 
 export interface DecisionRecord {
@@ -253,6 +301,7 @@ export type TriggerCommand =
   | "check_email"
   | "scan_contract_ops"
   | "run_factory_round"
+  | "audit_factory"
   | "contract_ops_dispatch_live";
 
 export type TriggerStatus = "queued" | "running" | "completed";
@@ -277,4 +326,5 @@ export interface PocketRadarState {
   triggers?: RemoteTrigger[];
   queued_prompts?: QueuedPrompt[];
   factory_order?: string[];
+  deal_reply_events?: Record<string, DealReplyOutboxEvent>;
 }

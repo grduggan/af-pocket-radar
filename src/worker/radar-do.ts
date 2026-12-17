@@ -1,8 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
 import { defaultEmptySnapshot } from "../shared/defaults";
+import { mergeFieldNotesIntoTargets } from "../shared/studioFieldOps";
 import { VALID_TRIGGER_STATUSES, validateTriggerInput } from "../shared/triggers";
 import type {
   CompletedEntry,
+  DealReplyOutboxEvent,
   DecisionRecord,
   OutboxQueueItem,
   PocketRadarState,
@@ -12,6 +14,7 @@ import type {
   RadarMessage,
   ReminderRecord,
   RemoteTrigger,
+  StudioFieldNote,
   TriggerCommand,
   TriggerStatus,
 } from "../shared/types";
@@ -123,6 +126,24 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         source TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'queued',
         created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS field_notes (
+        id TEXT PRIMARY KEY,
+        target_slug TEXT NOT NULL,
+        status TEXT NOT NULL,
+        note TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        synced INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS deal_reply_outbox (
+        action_id TEXT PRIMARY KEY,
+        card_id TEXT NOT NULL,
+        imap_ref TEXT NOT NULL,
+        edited_body TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        created_at TEXT NOT NULL,
+        sent_at TEXT,
+        error TEXT
       );
     `);
   }
@@ -254,23 +275,38 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
     const queues = this.loadQueuesMap();
     const triggers = this.loadTriggers();
     const queued_prompts = this.loadQueuedPrompts();
-    const appliedQueueIds = new Set(
-      (queues["contract-ops"] ?? [])
-        .filter((it) => it.status === "applied")
-        .map((it) => it.id)
-    );
-    if (appliedQueueIds.size > 0) {
+    const deal_reply_events = this.loadDealReplyEvents();
+    const terminalStatuses = new Set(["applied", "sent", "done", "held_3d", "snoozed_3d", "skipped"]);
+    const terminalQueueStatusMap = new Map<string, string>();
+    for (const it of queues["contract-ops"] ?? []) {
+      const st = String(it.status || "").toLowerCase();
+      if (terminalStatuses.has(st)) {
+        terminalQueueStatusMap.set(it.id, st);
+      }
+    }
+    if (terminalQueueStatusMap.size > 0 || Object.keys(deal_reply_events).length > 0) {
       snapshot.factories = snapshot.factories.map((fac) => {
         if (fac.slug !== "contract-ops" || !Array.isArray(fac.paste_cards)) {
           return fac;
         }
         return {
           ...fac,
-          paste_cards: fac.paste_cards.map((card) =>
-            appliedQueueIds.has(card.id) ? { ...card, status: "applied" } : card
-          ),
+          paste_cards: fac.paste_cards.map((card) => {
+            const termStatus = terminalQueueStatusMap.get(card.id);
+            const replyEv = deal_reply_events[card.id];
+            return {
+              ...card,
+              ...(termStatus ? { status: termStatus } : {}),
+              ...(replyEv?.status === "sent" && replyEv.sent_at ? { sent_at: replyEv.sent_at } : {}),
+            };
+          }),
         };
       });
+    }
+
+    if (Array.isArray(snapshot.studio_field_ops)) {
+      const fieldNotes = this.loadFieldNotes();
+      snapshot.studio_field_ops = mergeFieldNotesIntoTargets(snapshot.studio_field_ops, fieldNotes);
     }
 
     return {
@@ -285,7 +321,62 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       triggers,
       queued_prompts,
       factory_order,
+      deal_reply_events,
     };
+  }
+
+  private loadDealReplyEvents(): Record<string, DealReplyOutboxEvent> {
+    const rows = this.sql
+      .exec<{
+        action_id: string;
+        card_id: string;
+        imap_ref: string;
+        edited_body: string;
+        status: string;
+        created_at: string;
+        sent_at: string | null;
+        error: string | null;
+      }>("SELECT * FROM deal_reply_outbox ORDER BY created_at ASC")
+      .toArray();
+    const out: Record<string, DealReplyOutboxEvent> = {};
+    for (const r of rows) {
+      out[r.card_id] = {
+        action_id: r.action_id,
+        type: "SEND_DEAL_REPLY",
+        card_id: r.card_id,
+        imap_ref: r.imap_ref,
+        edited_body: r.edited_body,
+        status: (r.status as DealReplyOutboxEvent["status"]) || "queued",
+        created_at: r.created_at,
+        ...(r.sent_at ? { sent_at: r.sent_at } : {}),
+        ...(r.error ? { error: r.error } : {}),
+      };
+    }
+    return out;
+  }
+
+  private loadFieldNotes(onlyUnsynced = false): StudioFieldNote[] {
+    const query = onlyUnsynced
+      ? "SELECT id, target_slug, status, note, created_at, synced FROM field_notes WHERE synced = 0 ORDER BY created_at ASC"
+      : "SELECT id, target_slug, status, note, created_at, synced FROM field_notes ORDER BY created_at ASC LIMIT 500";
+    const rows = this.sql
+      .exec<{
+        id: string;
+        target_slug: string;
+        status: string;
+        note: string;
+        created_at: string;
+        synced: number;
+      }>(query)
+      .toArray();
+    return rows.map((r) => ({
+      id: r.id,
+      target_slug: r.target_slug,
+      status: r.status,
+      note: r.note,
+      created_at: r.created_at,
+      synced: Boolean(r.synced),
+    }));
   }
 
   private loadQueuedPrompts(statusFilter?: "queued" | "staged"): QueuedPrompt[] {
@@ -696,7 +787,14 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       if (
         !item &&
         slug === "contract-ops" &&
-        (choice === "Mark Applied" || choice === "Mark Sent" || choice === "Mark Done")
+        (choice === "Mark Applied" ||
+          choice === "Mark Sent" ||
+          choice === "Mark Done" ||
+          choice === "Mark Sent / Done" ||
+          choice === "Done" ||
+          choice === "Snooze 3d" ||
+          choice === "Hold 3d" ||
+          choice === "Skip")
       ) {
         const snap = this.loadSnapshot();
         const coFac = snap.factories.find((f) => f.slug === "contract-ops");
@@ -768,6 +866,123 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         items: updatedQueues[slug] ?? [],
         state: this.loadState(),
       });
+    }
+
+    if (method === "POST" && path === "/deal-reply/send") {
+      const body = await readJsonBody<{
+        action_id?: unknown;
+        card_id?: unknown;
+        imap_ref?: unknown;
+        edited_body?: unknown;
+      }>(request);
+      const action_id = typeof body?.action_id === "string" ? body.action_id.trim() : "";
+      const card_id = typeof body?.card_id === "string" ? body.card_id.trim() : "";
+      const imap_ref = typeof body?.imap_ref === "string" ? body.imap_ref.trim() : "";
+      const edited_body = typeof body?.edited_body === "string" ? body.edited_body.trim() : "";
+      if (!action_id || !card_id || !imap_ref || !edited_body) {
+        return jsonResponse({ ok: false, error: "action_id, card_id, imap_ref, and edited_body are required." }, 400);
+      }
+      const existing = this.sql
+        .exec<{
+          action_id: string;
+          card_id: string;
+          imap_ref: string;
+          edited_body: string;
+          status: string;
+          created_at: string;
+          sent_at: string | null;
+          error: string | null;
+        }>(
+          "SELECT * FROM deal_reply_outbox WHERE action_id = ? OR (card_id = ? AND status IN ('queued', 'sent')) LIMIT 1",
+          action_id,
+          card_id
+        )
+        .toArray()[0];
+      if (existing) {
+        return jsonResponse({
+          ok: true,
+          duplicate: true,
+          event: {
+            action_id: existing.action_id,
+            type: "SEND_DEAL_REPLY",
+            card_id: existing.card_id,
+            imap_ref: existing.imap_ref,
+            edited_body: existing.edited_body,
+            status: existing.status,
+            created_at: existing.created_at,
+            ...(existing.sent_at ? { sent_at: existing.sent_at } : {}),
+            ...(existing.error ? { error: existing.error } : {}),
+          },
+          state: this.loadState(),
+        });
+      }
+      const now = new Date().toISOString();
+      this.sql.exec(
+        `INSERT INTO deal_reply_outbox (action_id, card_id, imap_ref, edited_body, status, created_at)
+         VALUES (?, ?, ?, ?, 'queued', ?)`,
+        action_id,
+        card_id,
+        imap_ref,
+        edited_body,
+        now
+      );
+      const event: DealReplyOutboxEvent = {
+        action_id,
+        type: "SEND_DEAL_REPLY",
+        card_id,
+        imap_ref,
+        edited_body,
+        status: "queued",
+        created_at: now,
+      };
+      return jsonResponse({ ok: true, event, state: this.loadState() });
+    }
+
+    if (method === "POST" && path === "/deal-reply/ack") {
+      const body = await readJsonBody<{
+        action_id?: unknown;
+        card_id?: unknown;
+        status?: unknown;
+        sent_at?: unknown;
+        error?: unknown;
+      }>(request);
+      const action_id = typeof body?.action_id === "string" ? body.action_id.trim() : "";
+      const card_id = typeof body?.card_id === "string" ? body.card_id.trim() : "";
+      const status = body?.status === "sent" ? "sent" : "failed";
+      const sent_at = typeof body?.sent_at === "string" ? body.sent_at.trim() : new Date().toISOString();
+      const error = typeof body?.error === "string" ? body.error.trim() : null;
+      if (!action_id) {
+        return jsonResponse({ ok: false, error: "action_id is required." }, 400);
+      }
+      this.sql.exec(
+        `UPDATE deal_reply_outbox SET status = ?, sent_at = ?, error = ? WHERE action_id = ?`,
+        status,
+        status === "sent" ? sent_at : null,
+        error,
+        action_id
+      );
+      if (status === "sent" && card_id) {
+        const snap = this.loadSnapshot();
+        const coFac = snap.factories.find((f) => f.slug === "contract-ops");
+        const card = coFac?.paste_cards?.find((c) => c.id === card_id);
+        if (card) {
+          card.sent_at = sent_at;
+          const hist = Array.isArray(card.history) ? card.history : [];
+          hist.push({
+            timestamp: sent_at,
+            direction: "Outbound",
+            channel: "Email",
+            summary: "Sent reply from Pocket Radar.",
+          });
+          card.history = hist;
+          this.sql.exec(
+            `INSERT OR REPLACE INTO kv_store (key, value, updated_at) VALUES ('snapshot', ?, ?)`,
+            JSON.stringify(snap),
+            new Date().toISOString()
+          );
+        }
+      }
+      return jsonResponse({ ok: true, action_id, status });
     }
 
     if (method === "GET" && path === "/triggers") {
@@ -856,6 +1071,45 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       return jsonResponse({ ok: true, prompt: queuedPrompt, state: this.loadState() }, 201);
     }
 
+    if (method === "POST" && path === "/studio/field-ops/note") {
+      const body = await readJsonBody<{
+        id?: string;
+        target_slug?: string;
+        status?: string;
+        note?: string;
+        created_at?: string;
+      }>(request);
+      if (!body) return jsonResponse({ ok: false, error: "Invalid JSON payload" }, 400);
+      const targetSlug = String(body.target_slug ?? "").trim();
+      const status = String(body.status ?? "").trim();
+      if (!targetSlug || !status) {
+        return jsonResponse({ ok: false, error: "target_slug and status are required" }, 400);
+      }
+      const id = String(body.id ?? "").trim() || crypto.randomUUID();
+      const note = String(body.note ?? "").trim();
+      const createdAt = String(body.created_at ?? "").trim() || new Date().toISOString();
+
+      this.sql.exec(
+        `INSERT OR IGNORE INTO field_notes (id, target_slug, status, note, created_at, synced)
+         VALUES (?, ?, ?, ?, ?, 0)`,
+        id,
+        targetSlug,
+        status,
+        note,
+        createdAt
+      );
+
+      const savedNote: StudioFieldNote = {
+        id,
+        target_slug: targetSlug,
+        status,
+        note,
+        created_at: createdAt,
+        synced: false,
+      };
+      return jsonResponse({ ok: true, note: savedNote, state: this.loadState() }, 201);
+    }
+
     if (method === "GET" && path === "/sync/outbox") {
       const state = this.loadState();
       const pendingDecisions = Object.values(state.decisions).filter((d) => !d.synced);
@@ -882,6 +1136,10 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       }));
       const pendingTriggers = this.loadTriggers("queued");
       const pendingPrompts = this.loadQueuedPrompts("queued");
+      const pendingStudioNotes = this.loadFieldNotes(true);
+      const pendingDealReplies = Object.values(this.loadDealReplyEvents()).filter(
+        (ev) => ev.status === "queued"
+      );
 
       const markSynced = url.searchParams.get("ack") === "1";
       if (markSynced) {
@@ -890,6 +1148,7 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         this.sql.exec("UPDATE queue_actions SET synced = 1 WHERE synced = 0");
         this.sql.exec("UPDATE remote_triggers SET status = 'running' WHERE status = 'queued'");
         this.sql.exec("UPDATE queued_prompts SET status = 'staged' WHERE status = 'queued'");
+        this.sql.exec("UPDATE field_notes SET synced = 1 WHERE synced = 0");
       }
       return jsonResponse({
         ok: true,
@@ -899,6 +1158,8 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         pending_queue_actions: pendingQueueActions,
         pending_triggers: pendingTriggers,
         pending_prompts: pendingPrompts,
+        pending_studio_notes: pendingStudioNotes,
+        pending_deal_replies: pendingDealReplies,
         open_reminders: state.reminders.filter((r) => r.status === "open"),
       });
     }

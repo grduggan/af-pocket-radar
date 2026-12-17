@@ -5,6 +5,7 @@ export const VALID_TRIGGER_COMMANDS: readonly TriggerCommand[] = [
   "check_email",
   "scan_contract_ops",
   "run_factory_round",
+  "audit_factory",
   "contract_ops_dispatch_live",
 ];
 
@@ -15,7 +16,7 @@ export const VALID_TRIGGER_STATUSES: readonly TriggerStatus[] = [
 ];
 
 export interface QuickReconAction {
-  command: Exclude<TriggerCommand, "run_factory_round">;
+  command: Exclude<TriggerCommand, "run_factory_round" | "audit_factory">;
   label: string;
   shortLabel: string;
 }
@@ -51,12 +52,12 @@ export function validateTriggerInput(input: {
   const rawFactory =
     typeof input.factory === "string" ? input.factory.trim() : "";
 
-  if (rawCommand === "run_factory_round") {
+  if (rawCommand === "run_factory_round" || rawCommand === "audit_factory") {
     if (!rawFactory || !SLUG_RE.test(rawFactory)) {
       return {
         ok: false,
         statusCode: 400,
-        error: "run_factory_round requires a valid factory slug.",
+        error: `${rawCommand} requires a valid factory slug.`,
       };
     }
     return { ok: true, command: rawCommand, factory: rawFactory };
@@ -104,6 +105,8 @@ export function triggerCommandLabel(command: TriggerCommand): string {
       return "Contract Ops";
     case "run_factory_round":
       return "Run Recon";
+    case "audit_factory":
+      return "Audit Studio";
     case "contract_ops_dispatch_live":
       return "Dispatch Wave";
   }

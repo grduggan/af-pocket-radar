@@ -35,6 +35,7 @@ export function resolveFactoryHealth(
       !decisions[b.id] &&
       b.kind !== "active_lease" &&
       b.kind !== "dirty_worktree" &&
+      b.kind !== "next_up" &&
       b.lane !== "in_flight"
   ).length;
   const pendingQueueCount = countPendingQueueItems(options.queueItems ?? []);

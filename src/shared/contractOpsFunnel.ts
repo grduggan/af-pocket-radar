@@ -21,6 +21,17 @@ export const FUNNEL_STAGES: readonly FunnelStageMeta[] = [
   { id: "hot_replies", label: "Hot Replies" },
 ];
 
+export function getQuarantinedCount(funnel: ContractOpsFunnel | undefined): number {
+  const s = funnel?.summary;
+  if (!s) return 0;
+  if (typeof s.quarantined_low_score === "number" && Number.isFinite(s.quarantined_low_score)) {
+    return Math.max(0, s.quarantined_low_score);
+  }
+  const scraped = Number(s.scraped_total ?? 0) || 0;
+  const qualified = Number(s.qualified_75_plus ?? 0) || 0;
+  return Math.max(0, scraped - qualified);
+}
+
 export function getFunnelStageCount(
   funnel: ContractOpsFunnel | undefined,
   stage: ContractOpsFunnelStage
@@ -96,7 +107,16 @@ export function cleanFunnelText(raw: string | undefined | null): string {
   return raw.replace(/\*\*|`/g, "").trim();
 }
 
-const TERMINAL_CARD_STATUSES = new Set(["applied", "skipped", "sent", "done", "closed"]);
+const TERMINAL_CARD_STATUSES = new Set([
+  "applied",
+  "skipped",
+  "sent",
+  "done",
+  "closed",
+  "held_3d",
+  "snoozed_3d",
+  "snoozed",
+]);
 
 export function isCardPending(card: Pick<PasteCard, "status">): boolean {
   return !TERMINAL_CARD_STATUSES.has(String(card.status || "").trim().toLowerCase());

@@ -11,8 +11,11 @@ export const STATUS_PILL_MAP: Record<string, string> = {
   "Mark Applied": "applied",
   "Mark Sent": "sent",
   "Mark Done": "done",
+  "Mark Sent / Done": "done",
+  Done: "done",
   "Link 404": "link_404",
   "Hold 3d": "held_3d",
+  "Snooze 3d": "snoozed_3d",
   Skip: "skipped",
 };
 
