@@ -12,6 +12,7 @@ import {
   resolveCardWorkflowType,
   resolveDealBadgeTone,
   resolveLeadHref,
+  sortDealsByUrgency,
 } from "../shared/contractOpsFunnel";
 import { statusForChoice } from "../shared/outbox";
 import type { ContractOpsFunnel, ContractOpsFunnelLead, PasteCard } from "../shared/types";
@@ -240,5 +241,115 @@ describe("Contract-Ops Funnel Helpers", () => {
     expect(formatHistoryChannelLabel("Email")).toBe("✉️ Email");
     expect(formatHistoryChannelLabel("Portal")).toBe("🌐 Portal");
     expect(formatHistoryChannelLabel("Playwright")).toBe("🤖 Playwright");
+  });
+
+  it("sorts active deal cards by urgency-first order and re-indexes after archive", () => {
+    const unsorted: PasteCard[] = [
+      {
+        id: "hn",
+        card_type: "DEAL_REPLY",
+        workflow_type: "EMAIL_REPLY",
+        title: "HN",
+        company: "HN",
+        role: "CTO Launch Post",
+        url: "https://news.ycombinator.com/item?id=50910047",
+        paste_pitch: "Follow up",
+        status: "WARM",
+        score: 90,
+        next_action: "Await role scope details",
+        imap_ref: "gmail:1a27eb9c643f91f0",
+      },
+      {
+        id: "contra",
+        card_type: "DEAL_REPLY",
+        workflow_type: "PORTAL_PLATFORM",
+        title: "Contra",
+        company: "Contra",
+        role: "Audit Sprint",
+        url: "https://contra.com",
+        paste_pitch: "Confirm scope",
+        status: "WARM",
+        score: 100,
+        next_action: "Check Contra WARM inbound",
+      },
+      {
+        id: "wtf",
+        card_type: "DEAL_REPLY",
+        workflow_type: "PORTAL_PLATFORM",
+        title: "We The Flywheel",
+        company: "We The Flywheel",
+        role: "AI-Native Tech & Growth Director",
+        url: "https://wetheflywheel.com",
+        paste_pitch: "Confirm receipt",
+        status: "HOT",
+        score: 87,
+        next_action: "Complete 30-min timed assessment",
+      },
+      {
+        id: "dualtee",
+        card_type: "DEAL_REPLY",
+        workflow_type: "EMAIL_REPLY",
+        title: "Dualtee / micro1",
+        company: "Dualtee / micro1",
+        role: "AI Design Docs",
+        url: "https://www.micro1.ai",
+        paste_pitch: "Reply",
+        status: "WARM",
+        score: 88,
+        channel: "email",
+        imap_ref: "imap:INBOX:133169",
+        next_action: "Review Dualtee / micro1 details",
+      },
+      {
+        id: "ateam",
+        card_type: "DEAL_REPLY",
+        workflow_type: "PORTAL_PLATFORM",
+        title: "A.Team",
+        company: "A.Team",
+        role: "Builder Network",
+        url: "https://platform.a.team",
+        paste_pitch: "Reply",
+        status: "HOT",
+        score: 95,
+        next_action: "Read HOT inbound in platform.a.team",
+      },
+      {
+        id: "halfrad",
+        card_type: "DEAL_REPLY",
+        workflow_type: "EMAIL_REPLY",
+        title: "half radiation llc",
+        company: "half radiation llc",
+        role: "Security Audit",
+        url: "",
+        paste_pitch: "Repo nudge",
+        status: "HOT",
+        score: 90,
+        channel: "email",
+        imap_ref: "gmail:1a27b344b9aa4eab",
+        next_action: "Await read-only repo access (grduggan) to start 3-4h audit",
+        history: [
+          { timestamp: "2026-12-15 09:24", direction: "OUTBOUND", channel: "Email", summary: "Initial outreach" },
+          { timestamp: "2026-12-15 09:31", direction: "INBOUND", channel: "Email", summary: "Inbound reply" },
+          { timestamp: "2026-12-15 11:35", direction: "OUTBOUND", channel: "Email", summary: "Accepted $450" },
+        ],
+      },
+    ];
+
+    const { dealReplies } = partitionContractOpsCards(unsorted);
+    expect(dealReplies.map((c) => c.company)).toEqual([
+      "half radiation llc",
+      "A.Team",
+      "Dualtee / micro1",
+      "We The Flywheel",
+      "Contra",
+      "HN",
+    ]);
+    expect(dealReplies[0].history).toHaveLength(3);
+    expect(resolveCardWorkflowType(dealReplies[2])).toBe("EMAIL_REPLY");
+
+    // Archive #1 -> #2 (A.Team) dynamically becomes #1
+    const remaining = sortDealsByUrgency(dealReplies.filter((c) => c.id !== "halfrad"));
+    expect(remaining[0].company).toBe("A.Team");
+    expect(remaining).toHaveLength(5);
   });
 });

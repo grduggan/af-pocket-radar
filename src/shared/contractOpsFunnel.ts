@@ -138,6 +138,42 @@ export function resolveCardWorkflowType(
   return card.imap_ref ? "EMAIL_REPLY" : "PORTAL_PLATFORM";
 }
 
+export function computeDealUrgencyTier(
+  card: Pick<PasteCard, "company" | "next_action" | "status" | "workflow_type" | "imap_ref">
+): number {
+  const comp = String(card.company || "").toLowerCase();
+  const nextAct = String(card.next_action || "").toLowerCase();
+  const status = String(card.status || "").toUpperCase();
+  const wf = resolveCardWorkflowType(card as PasteCard);
+
+  if (comp.includes("half radiation") || nextAct.includes("repo access") || nextAct.includes("accepted")) {
+    return 1;
+  }
+  if (comp.includes("a.team") || (status === "HOT" && nextAct.includes("inbound"))) {
+    return 2;
+  }
+  if (comp.includes("dualtee") || comp.includes("micro1") || (wf === "EMAIL_REPLY" && comp !== "hn")) {
+    return 3;
+  }
+  if (comp.includes("flywheel") || nextAct.includes("assessment")) {
+    return 4;
+  }
+  if (comp.includes("contra") || wf === "PORTAL_PLATFORM") {
+    return 5;
+  }
+  return 6;
+}
+
+export function sortDealsByUrgency(cards: readonly PasteCard[]): PasteCard[] {
+  return [...cards].sort((a, b) => {
+    const tierDiff = computeDealUrgencyTier(a) - computeDealUrgencyTier(b);
+    if (tierDiff !== 0) return tierDiff;
+    const scoreDiff = Number(b.score ?? 0) - Number(a.score ?? 0);
+    if (scoreDiff !== 0) return scoreDiff;
+    return String(a.company || "").localeCompare(String(b.company || ""));
+  });
+}
+
 export function normalizeHistoryDirection(direction?: string): "INBOUND" | "OUTBOUND" {
   return String(direction || "").trim().toLowerCase() === "inbound" ? "INBOUND" : "OUTBOUND";
 }
@@ -168,7 +204,7 @@ export function partitionContractOpsCards(cards: readonly PasteCard[] | undefine
       portalAssists.push(card);
     }
   }
-  return { dealReplies, portalAssists };
+  return { dealReplies: sortDealsByUrgency(dealReplies), portalAssists };
 }
 
 export function resolveDealBadgeTone(status?: string): "hot" | "warm" | "neutral" {
