@@ -120,22 +120,46 @@ const TERMINAL_CARD_STATUSES = new Set([
   "snoozed",
 ]);
 
-export type CardWorkflowType = "EMAIL_REPLY" | "PORTAL_PLATFORM" | "PORTAL_ASSIST";
+export type CardWorkflowType = "EMAIL_REPLY" | "EMAIL_OUTREACH" | "PORTAL_PLATFORM" | "PORTAL_ASSIST";
 
 export function resolveCardWorkflowType(
   card: Pick<PasteCard, "workflow_type" | "card_type" | "channel" | "imap_ref">
 ): CardWorkflowType {
   const explicit = String(card.workflow_type || "").trim().toUpperCase();
-  if (explicit === "EMAIL_REPLY" || explicit === "PORTAL_PLATFORM" || explicit === "PORTAL_ASSIST") {
+  if (
+    explicit === "EMAIL_REPLY" ||
+    explicit === "EMAIL_OUTREACH" ||
+    explicit === "PORTAL_PLATFORM" ||
+    explicit === "PORTAL_ASSIST"
+  ) {
     return explicit;
   }
   const cardType = String(card.card_type || "").trim().toUpperCase();
+  if (cardType === "EMAIL_OUTREACH") {
+    return "EMAIL_OUTREACH";
+  }
   if (cardType !== "DEAL_REPLY") {
     return "PORTAL_ASSIST";
   }
   const ch = String(card.channel || "").trim().toLowerCase();
   if (ch === "portal") return "PORTAL_PLATFORM";
   return card.imap_ref ? "EMAIL_REPLY" : "PORTAL_PLATFORM";
+}
+
+export function isLowOrStaleCard(
+  card: Pick<PasteCard, "score" | "status" | "tier_badge">
+): boolean {
+  const st = String(card.status || "").trim().toUpperCase();
+  const tb = String(card.tier_badge || "").trim().toUpperCase();
+  const sc = card.score != null ? Number(card.score) : NaN;
+  return (
+    (!Number.isNaN(sc) && sc > 0 && sc < 75) ||
+    st === "LOW" ||
+    st === "STALE" ||
+    st === "COLD" ||
+    tb.includes("LOW") ||
+    tb.includes("STALE")
+  );
 }
 
 export function computeDealUrgencyTier(
@@ -174,6 +198,28 @@ export function sortDealsByUrgency(cards: readonly PasteCard[]): PasteCard[] {
   });
 }
 
+export function sortPocketRadarDeck(cards: readonly PasteCard[]): PasteCard[] {
+  const deckTier = (card: PasteCard): number => {
+    if (isLowOrStaleCard(card)) return 3;
+    const wf = resolveCardWorkflowType(card);
+    const ct = String(card.card_type || "").trim().toUpperCase();
+    if (ct === "DEAL_REPLY" && wf === "EMAIL_REPLY") return 0;
+    if (wf === "EMAIL_OUTREACH") return 1;
+    return 2;
+  };
+  return [...cards].sort((a, b) => {
+    const dtDiff = deckTier(a) - deckTier(b);
+    if (dtDiff !== 0) return dtDiff;
+    if (deckTier(a) === 0) {
+      const tierDiff = computeDealUrgencyTier(a) - computeDealUrgencyTier(b);
+      if (tierDiff !== 0) return tierDiff;
+    }
+    const scoreDiff = Number(b.score ?? 0) - Number(a.score ?? 0);
+    if (scoreDiff !== 0) return scoreDiff;
+    return String(a.company || "").localeCompare(String(b.company || ""));
+  });
+}
+
 export function normalizeHistoryDirection(direction?: string): "INBOUND" | "OUTBOUND" {
   return String(direction || "").trim().toLowerCase() === "inbound" ? "INBOUND" : "OUTBOUND";
 }
@@ -198,7 +244,7 @@ export function partitionContractOpsCards(cards: readonly PasteCard[] | undefine
   for (const card of cards ?? []) {
     if (!isCardPending(card)) continue;
     const type = String(card.card_type || "PORTAL_ASSIST").trim().toUpperCase();
-    if (type === "DEAL_REPLY") {
+    if (type === "DEAL_REPLY" || type === "EMAIL_OUTREACH") {
       dealReplies.push(card);
     } else {
       portalAssists.push(card);

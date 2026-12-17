@@ -743,7 +743,8 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       const coFac = snap.factories.find((f) => f.slug === "contract-ops");
       if (coFac && Array.isArray(coFac.paste_cards)) {
         for (const card of coFac.paste_cards) {
-          if (String(card.workflow_type || "").toUpperCase() === "EMAIL_REPLY" && card.id) {
+          const wf = String(card.workflow_type || "").toUpperCase();
+          if ((wf === "EMAIL_REPLY" || wf === "EMAIL_OUTREACH") && card.id) {
             this.sql.exec(
               `DELETE FROM deal_reply_outbox WHERE card_id = ? AND status = 'failed'`,
               card.id

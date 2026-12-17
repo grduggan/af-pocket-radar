@@ -39,7 +39,7 @@ input, textarea, select, button {
   min-height: 100dvh;
   display: flex;
   flex-direction: column;
-  padding-bottom: calc(74px + env(safe-area-inset-bottom));
+  padding-bottom: calc(140px + env(safe-area-inset-bottom));
 }
 
 .topbar {
@@ -1158,6 +1158,22 @@ input, textarea, select, button {
   border-color: rgba(251, 191, 36, 0.45);
 }
 
+.co-card.is-low-stale {
+  opacity: 0.72;
+}
+
+.co-low-stale-badge {
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--muted);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  white-space: nowrap;
+}
+
 .co-card.co-empty {
   align-items: flex-start;
   gap: 4px;
@@ -1287,8 +1303,8 @@ input, textarea, select, button {
 
 .studio-subapp-tile {
   cursor: pointer;
-  background: rgba(24, 33, 46, 0.45);
-  border: 1px solid var(--border);
+  background: transparent;
+  border: 1px solid transparent;
   min-height: 112px;
 }
 
@@ -1327,14 +1343,18 @@ input, textarea, select, button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 36px;
-  padding: 0 11px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: rgba(15, 23, 42, 0.55);
   color: var(--text);
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1;
   cursor: pointer;
   flex-shrink: 0;
 }
@@ -1387,8 +1407,7 @@ input, textarea, select, button {
   justify-content: center;
 }
 
-.field-status-choice,
-.field-action-link {
+.field-status-choice {
   min-height: 44px;
   display: inline-flex;
   align-items: center;
@@ -1396,15 +1415,30 @@ input, textarea, select, button {
   text-decoration: none;
 }
 
+.field-action-link {
+  height: 32px;
+  min-height: 32px;
+  padding: 4px 12px;
+  font-size: 13px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
 .field-ops-list {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  padding-bottom: 70dvh;
 }
 
 .field-shop-card {
   padding: 0;
   overflow: hidden;
+  scroll-margin-top: 64px;
 }
 
 .field-shop-header-btn {
@@ -1547,6 +1581,7 @@ input, textarea, select, button {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+  margin: 8px 0;
 }
 
 .field-status-selector {
@@ -1605,57 +1640,15 @@ input, textarea, select, button {
   resize: none;
 }
 
-.field-composer-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.field-mic-btn {
-  min-width: 44px;
+.field-save-btn {
+  width: 100%;
+  height: 44px;
   min-height: 44px;
-  padding: 0 12px;
-  border-radius: 12px;
-  border: 1px solid var(--border);
-  background: rgba(30, 41, 59, 0.8);
-  color: var(--text);
+  padding: 0 16px;
+  white-space: nowrap;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  cursor: pointer;
-  font-size: 16px;
-}
-
-.field-mic-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.field-mic-btn.is-listening {
-  border-color: rgba(239, 68, 68, 0.85);
-  background: rgba(239, 68, 68, 0.22);
-  animation: micPulse 1.2s ease-in-out infinite;
-}
-
-.mic-pulse-label {
-  font-size: 12px;
-  font-weight: 700;
-  color: #fecaca;
-}
-
-@keyframes micPulse {
-  0%, 100% {
-    box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.45);
-  }
-  50% {
-    box-shadow: 0 0 0 6px rgba(239, 68, 68, 0);
-  }
-}
-
-.field-save-btn {
-  flex: 1 1 auto;
-  min-height: 44px;
 }
 
 /* Contract Ops V2.1 Collapsible Drawer & Living Contact Cards */
@@ -1666,10 +1659,17 @@ input, textarea, select, button {
   overflow: hidden;
 }
 
+.co-drawer-header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .co-drawer-toggle {
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   min-height: 48px;
-  padding: 10px 14px;
+  padding: 10px 10px 10px 14px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1679,6 +1679,33 @@ input, textarea, select, button {
   color: var(--text);
   cursor: pointer;
   text-align: left;
+}
+
+.co-drawer-refresh-btn {
+  flex-shrink: 0;
+  width: 38px;
+  height: 38px;
+  margin-right: 8px;
+  border-radius: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  background: rgba(56, 189, 248, 0.08);
+  color: #38bdf8;
+  font-size: 16px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.co-drawer-refresh-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.co-drawer-refresh-btn.is-spinning > span {
+  display: inline-block;
+  animation: coSpin 0.8s linear infinite;
 }
 
 .co-drawer-title-row {
@@ -1900,6 +1927,17 @@ input, textarea, select, button {
   font-size: 13px;
   font-weight: 700;
   flex: 1 1 auto;
+}
+
+.co-send-error-banner {
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  color: #fecaca;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
 }
 
 .co-spinner {

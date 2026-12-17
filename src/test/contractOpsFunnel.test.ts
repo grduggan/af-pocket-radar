@@ -7,12 +7,14 @@ import {
   FUNNEL_STAGES,
   getFunnelStageCount,
   isCardPending,
+  isLowOrStaleCard,
   normalizeHistoryDirection,
   partitionContractOpsCards,
   resolveCardWorkflowType,
   resolveDealBadgeTone,
   resolveLeadHref,
   sortDealsByUrgency,
+  sortPocketRadarDeck,
 } from "../shared/contractOpsFunnel";
 import { statusForChoice } from "../shared/outbox";
 import type { ContractOpsFunnel, ContractOpsFunnelLead, PasteCard } from "../shared/types";
@@ -375,5 +377,68 @@ describe("Contract-Ops Funnel Helpers", () => {
     const remaining = sortDealsByUrgency(dealReplies.filter((c) => c.id !== "halfrad"));
     expect(remaining[0].company).toBe("A.Team");
     expect(remaining).toHaveLength(5);
+  });
+
+  it("sorts 4 tiers deterministically: EMAIL_REPLY -> EMAIL_OUTREACH -> PORTAL -> LOW / STALE", () => {
+    const cards: PasteCard[] = [
+      {
+        id: "low-1",
+        card_type: "PORTAL_ASSIST",
+        workflow_type: "PORTAL_ASSIST",
+        company: "LowCo",
+        role: "Platform Eng",
+        title: "LowCo — Platform Eng",
+        url: "https://low.example",
+        score: 70,
+        status: "LOW",
+        tier_badge: "LOW / STALE",
+        paste_pitch: "Hi there",
+      },
+      {
+        id: "portal-1",
+        card_type: "PORTAL_ASSIST",
+        workflow_type: "PORTAL_ASSIST",
+        company: "PortalCo",
+        role: "AI Engineer",
+        title: "PortalCo — AI Engineer",
+        url: "https://portal.example",
+        score: 82,
+        status: "READY",
+        paste_pitch: "Hi there",
+      },
+      {
+        id: "outreach-1",
+        card_type: "EMAIL_OUTREACH",
+        workflow_type: "EMAIL_OUTREACH",
+        company: "OutreachCo",
+        role: "Staff AI Architect",
+        title: "OutreachCo — Staff AI Architect",
+        url: "",
+        score: 85,
+        status: "READY",
+        paste_pitch: "Hi there\n\nBest,\nGreg",
+        guided_reply: "Hi there\n\nBest,\nGreg",
+        imap_ref: "outreach:outreachco",
+      },
+      {
+        id: "reply-1",
+        card_type: "DEAL_REPLY",
+        workflow_type: "EMAIL_REPLY",
+        company: "A.Team",
+        role: "Builder",
+        title: "A.Team — Builder",
+        url: "",
+        score: 95,
+        status: "HOT",
+        paste_pitch: "Hi there\n\nBest,\nGreg",
+        guided_reply: "Hi there\n\nBest,\nGreg",
+        imap_ref: "imap:INBOX:133142",
+      },
+    ];
+    const sorted = sortPocketRadarDeck(cards);
+    expect(sorted.map((c) => c.id)).toEqual(["reply-1", "outreach-1", "portal-1", "low-1"]);
+    expect(resolveCardWorkflowType(cards[2])).toBe("EMAIL_OUTREACH");
+    expect(isLowOrStaleCard(cards[0])).toBe(true);
+    expect(isLowOrStaleCard(cards[2])).toBe(false);
   });
 });

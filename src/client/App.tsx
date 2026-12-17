@@ -20,10 +20,12 @@ import {
   formatHistoryChannelLabel,
   getFunnelStageCount,
   getQuarantinedCount,
+  isLowOrStaleCard,
   normalizeHistoryDirection,
   partitionContractOpsCards,
   resolveCardWorkflowType,
   resolveDealBadgeTone,
+  sortPocketRadarDeck,
 } from "../shared/contractOpsFunnel";
 import { resolveQueueChoices } from "../shared/outbox";
 import {
@@ -1578,14 +1580,20 @@ export function App() {
                         return Boolean(c.sent_at || ev?.status === "sent");
                       });
                       const portalAssists = rawPortals.filter((c) => !tombstonedIds[c.id]);
+                      const deckCards = sortPocketRadarDeck([...dealReplies, ...portalAssists]).slice(0, 50);
+                      const emailDeckCount = deckCards.filter((c) => {
+                        const wf = resolveCardWorkflowType(c);
+                        return wf === "EMAIL_REPLY" || wf === "EMAIL_OUTREACH";
+                      }).length;
+                      const portalDeckCount = deckCards.length - emailDeckCount;
                       const resolvedExpandedDealId =
                         expandedDealCardId === undefined
-                          ? dealReplies[0]?.id ?? null
-                          : expandedDealCardId && dealReplies.some((c) => c.id === expandedDealCardId)
+                          ? deckCards[0]?.id ?? null
+                          : expandedDealCardId && deckCards.some((c) => c.id === expandedDealCardId)
                           ? expandedDealCardId
                           : expandedDealCardId === null
                           ? null
-                          : dealReplies[0]?.id ?? null;
+                          : deckCards[0]?.id ?? null;
                       const funnel = state?.snapshot.contract_ops_funnel;
                       const statusStrip = computeContractOpsStatusStrip(funnel, wave, dealReplies);
                       const quarantinedCount = getQuarantinedCount(funnel);
@@ -1610,8 +1618,7 @@ export function App() {
                                 <div className="co-drawer-title-row">
                                   <span className="co-drawer-title">Contract Ops</span>
                                   <span className="co-drawer-pills">
-                                    {dealReplies.length} Deals · {statusStrip.buffer} Buffer · Next{" "}
-                                    {statusStrip.nextWave.replace(" PST", "")}
+                                    {deckCards.length} Cards ({emailDeckCount} ✉️ · {portalDeckCount} 🖥️) · {statusStrip.buffer}
                                   </span>
                                 </div>
                                 <span className="co-drawer-chevron" aria-hidden="true">
@@ -1729,10 +1736,10 @@ export function App() {
                             </div>
                           )}
 
-                          {/* P0.1 & P0.2: Numbered Urgency Queue with Studio field-ops Collapsible Tiles */}
+                          {/* P0.1 & P0.2: Numbered Urgency Queue with Studio field-ops Collapsible Tiles (up to 50 cards) */}
                           {(activeTab === "deals" || portalAssists.length === 0) && (
                             <div className="field-ops-list" data-testid="co-deals-deck">
-                              {dealReplies.length === 0 ? (
+                              {deckCards.length === 0 ? (
                                 <div className="item-box co-card co-empty" data-testid="co-deals-empty">
                                   <strong>No active deal replies right now</strong>
                                   <span className="muted" style={{ fontSize: 13 }}>
@@ -1740,8 +1747,9 @@ export function App() {
                                   </span>
                                 </div>
                               ) : (
-                                dealReplies.map((card) => {
+                                deckCards.map((card) => {
                                   const tone = resolveDealBadgeTone(card.status);
+                                  const isLowStale = isLowOrStaleCard(card);
                                   const baseReply = card.guided_reply || card.paste_pitch || "";
                                   const replyText = editedReplies[card.id] ?? baseReply;
                                   const isCardExpanded = resolvedExpandedDealId === card.id;
@@ -1755,6 +1763,8 @@ export function App() {
                                     card.next_action || card.assist_reason || ""
                                   );
                                   const workflowType = resolveCardWorkflowType(card);
+                                  const isEmailWorkflow =
+                                    workflowType === "EMAIL_REPLY" || workflowType === "EMAIL_OUTREACH";
                                   const portalHref = card.portal_url || card.url || "";
                                   const hasPortalUrl = /^https?:\/\//i.test(portalHref);
                                   const outboxEv = state?.deal_reply_events?.[card.id];
@@ -1769,7 +1779,7 @@ export function App() {
                                       (sendingCardIds[card.id] || outboxEv?.status === "queued")
                                   );
                                   const isStalePortalErrorOnEmail = Boolean(
-                                    workflowType === "EMAIL_REPLY" &&
+                                    isEmailWorkflow &&
                                       outboxEv?.status === "failed" &&
                                       /open portal/i.test(outboxEv.error || "")
                                   );
@@ -1792,7 +1802,7 @@ export function App() {
                                       key={card.id}
                                       className={`item-box field-shop-card co-card is-${tone} ${
                                         isCardExpanded ? "is-expanded" : ""
-                                      }`}
+                                      } ${isLowStale ? "is-low-stale" : ""}`}
                                       data-testid={`deal-card-${card.id}`}
                                     >
                                       <button
@@ -1809,18 +1819,18 @@ export function App() {
                                         <div className="field-shop-head-left">
                                           <span
                                             className={`co-channel-badge ${
-                                              workflowType === "EMAIL_REPLY"
+                                              isEmailWorkflow
                                                 ? "co-channel-email"
                                                 : "co-channel-portal"
                                             }`}
                                             aria-label={
-                                              workflowType === "EMAIL_REPLY"
+                                              isEmailWorkflow
                                                 ? "Direct Email Reply"
                                                 : "Portal Copy & Paste"
                                             }
                                             data-testid={`deal-channel-${card.id}`}
                                           >
-                                            {workflowType === "EMAIL_REPLY" ? "✉️" : "🖥️"}
+                                            {isEmailWorkflow ? "✉️" : "🖥️"}
                                           </span>
                                           <div className="field-shop-title-wrap">
                                             <span className="field-shop-name">{entityName}</span>
@@ -1830,6 +1840,14 @@ export function App() {
                                           </div>
                                         </div>
                                         <div className="field-shop-head-right">
+                                          {isLowStale && (
+                                            <span
+                                              className="co-low-stale-badge"
+                                              data-testid="deal-low-stale-badge"
+                                            >
+                                              LOW / STALE
+                                            </span>
+                                          )}
                                           <span
                                             className={`field-status-pill co-status-pill-${tone}`}
                                             data-testid="deal-value-pill"
@@ -1865,7 +1883,7 @@ export function App() {
                                                 }
                                               />
                                               <div className="co-actions-row">
-                                                {workflowType === "EMAIL_REPLY" ? (
+                                                {isEmailWorkflow ? (
                                                   <button
                                                     type="button"
                                                     className="pill-btn pill-primary co-btn-grow"
@@ -1930,7 +1948,7 @@ export function App() {
                                                 </div>
                                               )}
                                               <div className="co-actions-row">
-                                              {workflowType === "EMAIL_REPLY" ? (
+                                              {isEmailWorkflow ? (
                                                 <>
                                                   {isSending ? (
                                                     <span
