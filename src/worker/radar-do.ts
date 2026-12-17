@@ -1,13 +1,20 @@
 import { DurableObject } from "cloudflare:workers";
 import { defaultEmptySnapshot } from "../shared/defaults";
+import { VALID_TRIGGER_STATUSES, validateTriggerInput } from "../shared/triggers";
 import type {
   CompletedEntry,
   DecisionRecord,
+  OutboxQueueItem,
   PocketRadarState,
   PocketSnapshot,
+  QueueActionSyncRecord,
   RadarMessage,
   ReminderRecord,
+  RemoteTrigger,
+  TriggerCommand,
+  TriggerStatus,
 } from "../shared/types";
+import { evaluateRemoteQueueAction } from "./queue-sync";
 
 function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -80,6 +87,33 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         endpoint TEXT PRIMARY KEY,
         payload TEXT NOT NULL,
         created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS factory_ack (
+        slug TEXT PRIMARY KEY,
+        last_seen_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS outbox_queue (
+        id TEXT PRIMARY KEY,
+        factory TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        status TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS queue_actions (
+        id TEXT PRIMARY KEY,
+        factory TEXT NOT NULL,
+        choice TEXT NOT NULL,
+        body_hash TEXT NOT NULL,
+        status TEXT NOT NULL,
+        decided_at TEXT NOT NULL,
+        synced INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS remote_triggers (
+        id TEXT PRIMARY KEY,
+        command TEXT NOT NULL,
+        factory TEXT,
+        status TEXT NOT NULL,
+        requested_at TEXT NOT NULL
       );
     `);
   }
@@ -184,6 +218,17 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       .exec<{ cnt: number }>("SELECT COUNT(*) as cnt FROM push_subscriptions")
       .toArray()[0]?.cnt ?? 0;
 
+    const ackRows = this.sql
+      .exec<{ slug: string; last_seen_at: string }>("SELECT slug, last_seen_at FROM factory_ack")
+      .toArray();
+    const last_seen_at: Record<string, string> = {};
+    for (const r of ackRows) {
+      last_seen_at[r.slug] = r.last_seen_at;
+    }
+
+    const queues = this.loadQueuesMap();
+    const triggers = this.loadTriggers();
+
     return {
       snapshot,
       decisions,
@@ -191,7 +236,91 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       reminders,
       completed: Array.from(mergedCompletedMap.values()),
       push_subscriptions_count: Number(subCount),
+      last_seen_at,
+      queues,
+      triggers,
     };
+  }
+
+  private loadTriggers(statusFilter?: TriggerStatus): RemoteTrigger[] {
+    const rows = statusFilter
+      ? this.sql
+          .exec<{
+            id: string;
+            command: string;
+            factory: string | null;
+            status: string;
+            requested_at: string;
+          }>(
+            "SELECT id, command, factory, status, requested_at FROM remote_triggers WHERE status = ? ORDER BY requested_at ASC LIMIT 40",
+            statusFilter
+          )
+          .toArray()
+      : this.sql
+          .exec<{
+            id: string;
+            command: string;
+            factory: string | null;
+            status: string;
+            requested_at: string;
+          }>(
+            "SELECT id, command, factory, status, requested_at FROM remote_triggers ORDER BY requested_at DESC LIMIT 40"
+          )
+          .toArray();
+    return rows.map((r) => ({
+      id: r.id,
+      command: r.command as TriggerCommand,
+      ...(r.factory ? { factory: r.factory } : {}),
+      status: r.status as TriggerStatus,
+      requested_at: r.requested_at,
+    }));
+  }
+
+  private loadQueuesMap(): Record<string, OutboxQueueItem[]> {
+    const rows = this.sql
+      .exec<{ id: string; factory: string; payload: string; status: string }>(
+        "SELECT id, factory, payload, status FROM outbox_queue ORDER BY updated_at DESC"
+      )
+      .toArray();
+    const queues: Record<string, OutboxQueueItem[]> = {};
+    for (const r of rows) {
+      try {
+        const parsed = JSON.parse(r.payload) as OutboxQueueItem;
+        const item: OutboxQueueItem = { ...parsed, status: r.status || parsed.status };
+        if (!queues[r.factory]) queues[r.factory] = [];
+        queues[r.factory].push(item);
+      } catch {
+        // Ignore malformed queue rows
+      }
+    }
+    return queues;
+  }
+
+  private upsertQueues(queues: Record<string, OutboxQueueItem[]>): void {
+    const now = new Date().toISOString();
+    const unsyncedIds = new Set(
+      this.sql
+        .exec<{ id: string }>("SELECT id FROM queue_actions WHERE synced = 0")
+        .toArray()
+        .map((r) => r.id)
+    );
+    for (const [slug, items] of Object.entries(queues)) {
+      if (!Array.isArray(items)) continue;
+      for (const item of items) {
+        if (!item?.id) continue;
+        const factory = item.factory || slug;
+        if (unsyncedIds.has(item.id)) continue;
+        this.sql.exec(
+          `INSERT OR REPLACE INTO outbox_queue (id, factory, payload, status, updated_at)
+           VALUES (?, ?, ?, ?, ?)`,
+          item.id,
+          factory,
+          JSON.stringify({ ...item, factory }),
+          item.status || "pending",
+          item.updated_at || now
+        );
+      }
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -375,6 +504,9 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         JSON.stringify(snap),
         new Date().toISOString()
       );
+      if (snap.queues && typeof snap.queues === "object") {
+        this.upsertQueues(snap.queues);
+      }
       return jsonResponse({
         ok: true,
         factories: snap.factories.length,
@@ -382,20 +514,210 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       });
     }
 
+    if (method === "POST" && path === "/sync/queues") {
+      const body = await readJsonBody<{ queues?: Record<string, OutboxQueueItem[]> }>(request);
+      if (!body || !body.queues || typeof body.queues !== "object") {
+        return jsonResponse({ error: "Invalid queues payload" }, 400);
+      }
+      this.upsertQueues(body.queues);
+      return jsonResponse({ ok: true });
+    }
+
+    if (method === "POST" && path.startsWith("/factories/") && path.endsWith("/ack")) {
+      const rawSlug = path.slice("/factories/".length, -"/ack".length);
+      let slug = "";
+      try {
+        slug = decodeURIComponent(rawSlug).trim();
+      } catch {
+        return jsonResponse({ error: "Invalid factory slug" }, 400);
+      }
+      if (!slug || slug.includes("/")) {
+        return jsonResponse({ error: "Invalid factory slug" }, 400);
+      }
+      const body = await readJsonBody<{ seen_at?: string }>(request);
+      const seenAt =
+        body?.seen_at && Number.isFinite(Date.parse(body.seen_at))
+          ? body.seen_at
+          : new Date().toISOString();
+      this.sql.exec(
+        `INSERT OR REPLACE INTO factory_ack (slug, last_seen_at) VALUES (?, ?)`,
+        slug,
+        seenAt
+      );
+      return jsonResponse({
+        ok: true,
+        slug,
+        last_seen_at: seenAt,
+        state: this.loadState(),
+      });
+    }
+
+    if (method === "GET" && path === "/queue") {
+      const queues = this.loadQueuesMap();
+      const slug = url.searchParams.get("slug")?.trim();
+      if (slug) {
+        return jsonResponse({ slug, items: queues[slug] ?? [] });
+      }
+      const slugsParam = url.searchParams.get("slugs")?.trim();
+      if (slugsParam) {
+        const filtered: Record<string, OutboxQueueItem[]> = {};
+        for (const s of slugsParam.split(",").map((x) => x.trim()).filter(Boolean)) {
+          filtered[s] = queues[s] ?? [];
+        }
+        return jsonResponse({ queues: filtered });
+      }
+      return jsonResponse({ queues });
+    }
+
+    if (method === "POST" && path === "/queue/action") {
+      const body = await readJsonBody<{
+        slug?: string;
+        id?: string;
+        choice?: string;
+        body_hash?: string;
+      }>(request);
+      if (!body) return jsonResponse({ error: "Invalid JSON payload" }, 400);
+      const slug = String(body.slug ?? "").trim();
+      const id = String(body.id ?? "").trim();
+      const choice = String(body.choice ?? "").trim();
+      if (!slug || !id || !choice) {
+        return jsonResponse({ error: "slug, id, and choice are required" }, 400);
+      }
+
+      const queues = this.loadQueuesMap();
+      const factoryItems = queues[slug] ?? [];
+      const item = factoryItems.find((it) => it.id === id);
+      const outcome = evaluateRemoteQueueAction(item, {
+        slug,
+        id,
+        choice,
+        bodyHash: typeof body.body_hash === "string" ? body.body_hash : undefined,
+      });
+
+      if (!outcome.ok || !outcome.item) {
+        return jsonResponse({ ok: false, error: outcome.error }, outcome.statusCode);
+      }
+
+      const now = new Date().toISOString();
+      if (outcome.mutated && outcome.nextStatus) {
+        this.sql.exec(
+          `INSERT OR REPLACE INTO outbox_queue (id, factory, payload, status, updated_at)
+           VALUES (?, ?, ?, ?, ?)`,
+          outcome.item.id,
+          slug,
+          JSON.stringify(outcome.item),
+          outcome.nextStatus,
+          now
+        );
+        this.sql.exec(
+          `INSERT OR REPLACE INTO queue_actions (id, factory, choice, body_hash, status, decided_at, synced)
+           VALUES (?, ?, ?, ?, ?, ?, 0)`,
+          outcome.item.id,
+          slug,
+          choice,
+          (outcome.item.body_hash ?? "").trim(),
+          outcome.nextStatus,
+          now
+        );
+      }
+
+      const updatedQueues = this.loadQueuesMap();
+      return jsonResponse({
+        ok: true,
+        item: outcome.item,
+        items: updatedQueues[slug] ?? [],
+        state: this.loadState(),
+      });
+    }
+
+    if (method === "GET" && path === "/triggers") {
+      return jsonResponse({ ok: true, triggers: this.loadTriggers() });
+    }
+
+    if (method === "POST" && path === "/triggers") {
+      const body = await readJsonBody<{ command?: unknown; factory?: unknown }>(request);
+      if (!body) return jsonResponse({ ok: false, error: "Invalid JSON payload" }, 400);
+      const validated = validateTriggerInput(body);
+      if (!validated.ok) {
+        return jsonResponse({ ok: false, error: validated.error }, validated.statusCode);
+      }
+      const id = `trg-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+      const requestedAt = new Date().toISOString();
+      this.sql.exec(
+        `INSERT INTO remote_triggers (id, command, factory, status, requested_at)
+         VALUES (?, ?, ?, 'queued', ?)`,
+        id,
+        validated.command,
+        validated.factory ?? null,
+        requestedAt
+      );
+      const trigger: RemoteTrigger = {
+        id,
+        command: validated.command,
+        ...(validated.factory ? { factory: validated.factory } : {}),
+        status: "queued",
+        requested_at: requestedAt,
+      };
+      return jsonResponse({ ok: true, trigger, state: this.loadState() }, 201);
+    }
+
+    if (method === "PATCH" && path.startsWith("/triggers/")) {
+      let triggerId = "";
+      try {
+        triggerId = decodeURIComponent(path.slice("/triggers/".length)).trim();
+      } catch {
+        return jsonResponse({ ok: false, error: "Invalid trigger id" }, 400);
+      }
+      const body = await readJsonBody<{ status?: string }>(request);
+      if (!body) return jsonResponse({ ok: false, error: "Invalid JSON payload" }, 400);
+      const nextStatus = String(body.status ?? "").trim() as TriggerStatus;
+      if (!VALID_TRIGGER_STATUSES.includes(nextStatus)) {
+        return jsonResponse({ ok: false, error: "Invalid trigger status" }, 400);
+      }
+      this.sql.exec("UPDATE remote_triggers SET status = ? WHERE id = ?", nextStatus, triggerId);
+      return jsonResponse({ ok: true, triggers: this.loadTriggers(), state: this.loadState() });
+    }
+
     if (method === "GET" && path === "/sync/outbox") {
       const state = this.loadState();
       const pendingDecisions = Object.values(state.decisions).filter((d) => !d.synced);
       const pendingMessages = state.messages.filter((m) => m.sender === "ME" && !m.synced);
+      const queueActionRows = this.sql
+        .exec<{
+          id: string;
+          factory: string;
+          choice: string;
+          body_hash: string;
+          status: string;
+          decided_at: string;
+          synced: number;
+        }>("SELECT * FROM queue_actions WHERE synced = 0 ORDER BY decided_at ASC")
+        .toArray();
+      const pendingQueueActions: QueueActionSyncRecord[] = queueActionRows.map((r) => ({
+        id: r.id,
+        factory: r.factory,
+        choice: r.choice,
+        body_hash: r.body_hash || undefined,
+        status: r.status,
+        decided_at: r.decided_at,
+        synced: Boolean(r.synced),
+      }));
+      const pendingTriggers = this.loadTriggers("queued");
+
       const markSynced = url.searchParams.get("ack") === "1";
       if (markSynced) {
         this.sql.exec("UPDATE decisions SET synced = 1 WHERE synced = 0");
         this.sql.exec("UPDATE messages SET synced = 1 WHERE sender = 'ME' AND synced = 0");
+        this.sql.exec("UPDATE queue_actions SET synced = 1 WHERE synced = 0");
+        this.sql.exec("UPDATE remote_triggers SET status = 'running' WHERE status = 'queued'");
       }
       return jsonResponse({
         ok: true,
         fetched_at: new Date().toISOString(),
         pending_decisions: pendingDecisions,
         pending_messages: pendingMessages,
+        pending_queue_actions: pendingQueueActions,
+        pending_triggers: pendingTriggers,
         open_reminders: state.reminders.filter((r) => r.status === "open"),
       });
     }

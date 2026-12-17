@@ -9,6 +9,8 @@ export interface FactoryBlocker {
   detail: string;
   calm_action?: string;
   options: string[];
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface NewsStory {
@@ -17,6 +19,8 @@ export interface NewsStory {
   kind: "milestone" | "commit" | string;
   headline: string;
   detail: string;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface FactoryTile {
@@ -28,6 +32,7 @@ export interface FactoryTile {
   domain: string;
   status: string;
   dirty_files: number;
+  loose_files?: string[];
   leased: boolean;
   badge_count: number;
   level: TileLevel;
@@ -74,6 +79,18 @@ export interface OutboxQueueItem {
   body_hash?: string;
   status: string;
   choices?: string[];
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface QueueActionSyncRecord {
+  id: string;
+  factory: string;
+  choice: string;
+  body_hash?: string;
+  status: string;
+  decided_at: string;
+  synced: boolean;
 }
 
 export interface PocketSnapshot {
@@ -92,6 +109,7 @@ export interface PocketSnapshot {
   bulletin: BulletinItem[];
   calendar: CalendarEntry[];
   completed: CompletedEntry[];
+  queues?: Record<string, OutboxQueueItem[]>;
 }
 
 export interface DecisionRecord {
@@ -120,6 +138,22 @@ export interface ReminderRecord {
   created_at: string;
 }
 
+export type TriggerCommand =
+  | "run_rounds"
+  | "check_email"
+  | "scan_contract_ops"
+  | "run_factory_round";
+
+export type TriggerStatus = "queued" | "running" | "completed";
+
+export interface RemoteTrigger {
+  id: string;
+  command: TriggerCommand;
+  factory?: string;
+  status: TriggerStatus;
+  requested_at: string;
+}
+
 export interface PocketRadarState {
   snapshot: PocketSnapshot;
   decisions: Record<string, DecisionRecord>;
@@ -127,4 +161,7 @@ export interface PocketRadarState {
   reminders: ReminderRecord[];
   completed: CompletedEntry[];
   push_subscriptions_count: number;
+  last_seen_at?: Record<string, string>;
+  queues?: Record<string, OutboxQueueItem[]>;
+  triggers?: RemoteTrigger[];
 }

@@ -1,7 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { campusTheme, factoryBadge, resolveTileStatus } from "../shared/factoryPalette";
-import { countPendingQueueItems, resolveQueueChoices } from "../shared/outbox";
-import type { FactoryTile, OutboxQueueItem, PocketRadarState } from "../shared/types";
+import {
+  computeFactoryDeltaBadge,
+  factoryMonogram,
+  resolveFactoryHealth,
+  resolveSnapshotFreshness,
+} from "../shared/factoryHealth";
+import { campusTheme, factoryBadge } from "../shared/factoryPalette";
+import { resolveQueueChoices } from "../shared/outbox";
+import {
+  QUICK_RECON_ACTIONS,
+  findActiveTrigger,
+  triggerCommandLabel,
+} from "../shared/triggers";
+import type {
+  FactoryTile,
+  OutboxQueueItem,
+  PocketRadarState,
+  RemoteTrigger,
+  TriggerCommand,
+} from "../shared/types";
 
 type TabId = "board" | "radar" | "done";
 
@@ -19,8 +36,10 @@ export function App() {
 
   const [state, setState] = useState<PocketRadarState | null>(null);
   const [queues, setQueues] = useState<Record<string, OutboxQueueItem[]>>({});
+  const [triggers, setTriggers] = useState<RemoteTrigger[]>([]);
+  const [lastSeenMap, setLastSeenMap] = useState<Record<string, string>>({});
   const [tab, setTab] = useState<TabId>("board");
-  const [selectedSlug, setSelectedSlug] = useState<string>("");
+  const [focusedSlug, setFocusedSlug] = useState<string | null>(null);
   const [expandedNewsId, setExpandedNewsId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -46,6 +65,19 @@ export function App() {
     }
   }, []);
 
+  const loadTriggers = useCallback(async () => {
+    try {
+      const res = await fetch("/api/triggers", { credentials: "same-origin" });
+      if (!res.ok) return;
+      const data = (await res.json()) as { triggers?: RemoteTrigger[] };
+      if (Array.isArray(data.triggers)) {
+        setTriggers(data.triggers);
+      }
+    } catch {
+      // Graceful fallback when local trigger endpoint is unavailable
+    }
+  }, []);
+
   const loadState = useCallback(async () => {
     const res = await fetch("/api/state", { credentials: "same-origin" });
     if (res.status === 401) {
@@ -55,11 +87,18 @@ export function App() {
     if (!res.ok) return;
     const data = (await res.json()) as PocketRadarState;
     setState(data);
-    if (!selectedSlug && data.snapshot.factories.length > 0) {
-      setSelectedSlug(data.snapshot.factories[0].slug);
+    if (data.last_seen_at) {
+      setLastSeenMap((prev) => ({ ...prev, ...data.last_seen_at }));
     }
-    void loadQueues(data.snapshot.factories.map((f) => f.slug));
-  }, [loadQueues, selectedSlug]);
+    if (data.queues) {
+      setQueues((prev) => ({ ...prev, ...data.queues }));
+    }
+    if (Array.isArray(data.triggers)) {
+      setTriggers(data.triggers);
+    }
+    void loadQueues((data.snapshot.factories ?? []).map((f) => f.slug));
+    void loadTriggers();
+  }, [loadQueues, loadTriggers]);
 
   const checkAuth = useCallback(async () => {
     const res = await fetch("/api/auth/status", { credentials: "same-origin" });
@@ -145,8 +184,12 @@ export function App() {
         ok?: boolean;
         error?: string;
         items?: OutboxQueueItem[];
+        state?: PocketRadarState;
       };
       if (res.ok && data.ok) {
+        if (data.state) {
+          setState(data.state);
+        }
         if (Array.isArray(data.items)) {
           const targetSlug = item.factory || factorySlug;
           setQueues((prev) => ({ ...prev, [targetSlug]: data.items! }));
@@ -154,6 +197,74 @@ export function App() {
         setStatusBanner(choice === "Copy + Open" ? "Copied & opened" : `${choice}: ${item.target}`);
       } else {
         setStatusBanner(data.error || `Failed: ${choice}`);
+      }
+      window.setTimeout(() => setStatusBanner(""), 2600);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleOpenFactory = async (slug: string) => {
+    setFocusedSlug(slug);
+    setExpandedNewsId(null);
+    const optimisticNow = new Date().toISOString();
+    setLastSeenMap((prev) => ({ ...prev, [slug]: optimisticNow }));
+    try {
+      const res = await fetch(`/api/factories/${encodeURIComponent(slug)}/ack`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ seen_at: optimisticNow }),
+      });
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as {
+          last_seen_at?: string;
+          state?: PocketRadarState;
+        };
+        if (data.last_seen_at) {
+          setLastSeenMap((prev) => ({ ...prev, [slug]: data.last_seen_at! }));
+        }
+        if (data.state) {
+          setState(data.state);
+        }
+      }
+    } catch {
+      // Keep optimistic ack on transient network error
+    }
+  };
+
+  const handleTrigger = async (command: TriggerCommand, factory?: string) => {
+    const key = factory ? `trigger:${command}:${factory}` : `trigger:${command}`;
+    setBusyId(key);
+    try {
+      const res = await fetch("/api/triggers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ command, ...(factory ? { factory } : {}) }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        trigger?: RemoteTrigger;
+        triggers?: RemoteTrigger[];
+        state?: PocketRadarState;
+      };
+      if (res.ok && data.ok) {
+        if (data.state) {
+          setState(data.state);
+          if (Array.isArray(data.state.triggers)) {
+            setTriggers(data.state.triggers);
+          }
+        } else if (Array.isArray(data.triggers)) {
+          setTriggers(data.triggers);
+        } else if (data.trigger) {
+          setTriggers((prev) => [data.trigger!, ...prev.filter((t) => t.id !== data.trigger!.id)]);
+        }
+        const label = triggerCommandLabel(command);
+        setStatusBanner(factory ? `Queued: ${label} (${factory})` : `Queued: ${label}`);
+      } else {
+        setStatusBanner(data.error || "Failed to queue trigger");
       }
       window.setTimeout(() => setStatusBanner(""), 2600);
     } finally {
@@ -227,17 +338,18 @@ export function App() {
     }
   };
 
+  const allFactories = useMemo(() => state?.snapshot.factories ?? [], [state]);
   const homeFactories = useMemo(
-    () => (state?.snapshot.factories ?? []).filter((f) => f.campus === "home"),
-    [state]
+    () => allFactories.filter((f) => f.campus === "home"),
+    [allFactories]
   );
   const entFactories = useMemo(
-    () => (state?.snapshot.factories ?? []).filter((f) => f.campus !== "home"),
-    [state]
+    () => allFactories.filter((f) => f.campus !== "home"),
+    [allFactories]
   );
   const selectedFactory: FactoryTile | undefined = useMemo(
-    () => (state?.snapshot.factories ?? []).find((f) => f.slug === selectedSlug) ?? state?.snapshot.factories[0],
-    [state, selectedSlug]
+    () => (focusedSlug ? allFactories.find((f) => f.slug === focusedSlug) : undefined),
+    [allFactories, focusedSlug]
   );
 
   if (!auth) {
@@ -307,11 +419,19 @@ export function App() {
   const pendingDecisionCount = Object.values(decisions).filter((d) => !d.synced).length;
 
   const renderFactoryTile = (f: FactoryTile) => {
-    const rem = remainingBlockers(f);
-    const pendingQueueCount = countPendingQueueItems(queues[f.slug] ?? []);
+    const factoryQueue = queues[f.slug] ?? [];
+    const health = resolveFactoryHealth(f, {
+      decisions,
+      queueItems: factoryQueue,
+    });
+    const deltaCount = computeFactoryDeltaBadge(f, {
+      lastSeenAt: lastSeenMap[f.slug],
+      decisions,
+      queueItems: factoryQueue,
+    });
     const theme = campusTheme(f.campus);
     const badge = factoryBadge(f);
-    const signal = resolveTileStatus(f, rem);
+    const monogram = factoryMonogram(f.slug);
     const isSelected = selectedFactory?.slug === f.slug;
 
     return (
@@ -320,7 +440,10 @@ export function App() {
         type="button"
         data-factory-slug={f.slug}
         data-campus={f.campus}
-        className={`factory-tile campus-${f.campus} ${isSelected ? "active" : ""}`}
+        data-health={health.health}
+        className={`iphone-tile factory-tile campus-${f.campus} health-${health.health} ${
+          isSelected ? "active" : ""
+        }`}
         style={
           {
             "--tile-surface": theme.surface,
@@ -329,39 +452,33 @@ export function App() {
             "--tile-highlight": theme.highlight,
           } as React.CSSProperties
         }
-        onClick={() => {
-          setSelectedSlug(f.slug);
-          setExpandedNewsId(null);
-        }}
+        onClick={() => void handleOpenFactory(f.slug)}
       >
-        <span className="tile-bar" />
-        <div className="tile-head">
-          <span className="tile-identity">
-            <span className="tile-emblem" aria-hidden="true">
-              {badge}
-            </span>
-            <span className="tile-name">{f.slug}</span>
-          </span>
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-            {pendingQueueCount > 0 && (
-              <span
-                className="tile-queue-badge"
-                data-testid={`queue-badge-${f.slug}`}
-                title={`${pendingQueueCount} pending queue item(s)`}
-              >
-                {pendingQueueCount}
-              </span>
-            )}
+        <div className="iphone-app-icon">
+          {deltaCount > 0 && (
             <span
-              className={`tile-status-sign tone-${signal.tone}`}
-              title={`Status: ${signal.label}`}
+              className="ios-badge"
+              data-testid={`delta-badge-${f.slug}`}
+              aria-label={`${deltaCount} unread updates`}
             >
-              <span aria-hidden="true">{signal.orb}</span>
-              {rem > 0 && <span className="tile-status-count">{rem}</span>}
+              {deltaCount > 99 ? "99+" : deltaCount}
             </span>
+          )}
+          <span className="iphone-emoji" aria-hidden="true">
+            {badge}
           </span>
+          <span className="iphone-monogram">{monogram}</span>
+          <span
+            className={`iphone-status-dot health-${health.health}`}
+            title={`Health: ${health.label}`}
+            aria-label={`Health: ${health.label}`}
+          />
         </div>
-        <div className="tile-sub">{f.domain}</div>
+        <div className="iphone-tile-name">{f.slug}</div>
+        <div className={`iphone-tile-sub tone-${health.tone}`}>
+          <span aria-hidden="true">{health.orb}</span>
+          <span>{health.label}</span>
+        </div>
       </button>
     );
   };
@@ -390,7 +507,52 @@ export function App() {
       <main className="main-content">
         {tab === "board" && (
           <>
-            {!state || state.snapshot.factories.length === 0 ? (
+            {!selectedFactory && state && (
+              <section className="quick-recon-bar" aria-label="Quick Recon">
+                <div className="quick-recon-head">
+                  <span className="section-label" style={{ margin: 0 }}>
+                    Quick Recon
+                  </span>
+                  {(() => {
+                    const freshness = resolveSnapshotFreshness(state.snapshot.generated_at);
+                    return (
+                      <span
+                        className={`freshness-pill ${freshness.stale ? "is-stale" : ""}`}
+                        data-testid="snapshot-freshness"
+                      >
+                        {freshness.label}
+                      </span>
+                    );
+                  })()}
+                </div>
+                <div className="quick-recon-actions">
+                  {QUICK_RECON_ACTIONS.map((action) => {
+                    const active = findActiveTrigger(triggers, action.command);
+                    const isBusy = busyId === `trigger:${action.command}`;
+                    return (
+                      <button
+                        key={action.command}
+                        type="button"
+                        data-testid={`trigger-${action.command}`}
+                        disabled={isBusy || Boolean(active)}
+                        className={`recon-btn ${active ? `is-${active.status}` : ""}`}
+                        onClick={() => void handleTrigger(action.command)}
+                      >
+                        {active && <span className="recon-dot" aria-hidden="true" />}
+                        <span>{action.label}</span>
+                        {active && (
+                          <span className="recon-state">
+                            {active.status === "running" ? "Running" : "Queued"}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
+            {!state || (state.snapshot.factories ?? []).length === 0 ? (
               <div className="card">
                 <div style={{ fontWeight: 700 }}>Waiting for First Home Vault Sync</div>
                 <div className="muted">
@@ -398,35 +560,49 @@ export function App() {
                   factories, news feeds, and redacted bulletin items here.
                 </div>
               </div>
+            ) : !selectedFactory ? (
+              <>
+                {homeFactories.length > 0 && (
+                  <section>
+                    <div className="campus-head">
+                      <h2 className="section-label" style={{ margin: 0 }}>
+                        Home Campus
+                      </h2>
+                      <span className="campus-legend">🔴 Blocker · 🟡 Active · 🟢 Idle</span>
+                    </div>
+                    <div className="iphone-grid">
+                      {homeFactories.map(renderFactoryTile)}
+                    </div>
+                  </section>
+                )}
+
+                {entFactories.length > 0 && (
+                  <section>
+                    <div className="campus-head">
+                      <h2 className="section-label" style={{ margin: 0 }}>
+                        Enterprise Campus
+                      </h2>
+                      {homeFactories.length === 0 && (
+                        <span className="campus-legend">🔴 Blocker · 🟡 Active · 🟢 Idle</span>
+                      )}
+                    </div>
+                    <div className="iphone-grid">
+                      {entFactories.map(renderFactoryTile)}
+                    </div>
+                  </section>
+                )}
+              </>
             ) : (
               <>
-                <section>
-                  <div className="campus-head">
-                    <h2 className="section-label" style={{ margin: 0 }}>
-                      Home Campus
-                    </h2>
-                    <span className="campus-legend">🔴 Action · 🟡 Open · 🟢 Clear</span>
-                  </div>
-                  <div className="tile-grid">
-                    {homeFactories.map(renderFactoryTile)}
-                  </div>
-                </section>
-
-                <section>
-                  <h2 className="section-label">Enterprise Campus</h2>
-                  <div className="tile-grid tile-grid-ent">
-                    {entFactories.map(renderFactoryTile)}
-                  </div>
-                </section>
-
-                {selectedFactory && (() => {
+                {(() => {
                   const selTheme = campusTheme(selectedFactory.campus);
                   const selBadge = factoryBadge(selectedFactory);
-                  const selRem = remainingBlockers(selectedFactory);
-                  const selSignal = resolveTileStatus(selectedFactory, selRem);
-                  const pendingQueue = (queues[selectedFactory.slug] ?? []).filter(
-                    (it) => it.status === "pending"
-                  );
+                  const factoryQueue = queues[selectedFactory.slug] ?? [];
+                  const selHealth = resolveFactoryHealth(selectedFactory, {
+                    decisions,
+                    queueItems: factoryQueue,
+                  });
+                  const pendingQueue = factoryQueue.filter((it) => it.status === "pending");
                   return (
                   <section
                     className="card detail-card"
@@ -439,6 +615,51 @@ export function App() {
                     }
                   >
                     <span className="detail-bar" />
+                    <div className="detail-nav-row">
+                      <button
+                        type="button"
+                        className="ghost-btn"
+                        onClick={() => setFocusedSlug(null)}
+                      >
+                        ← Home Grid
+                      </button>
+                      <div className="detail-nav-actions">
+                        <span className="muted">{selectedFactory.domain}</span>
+                        {(() => {
+                          const factoryTrigger = findActiveTrigger(
+                            triggers,
+                            "run_factory_round",
+                            selectedFactory.slug
+                          );
+                          const isTriggerBusy =
+                            busyId === `trigger:run_factory_round:${selectedFactory.slug}`;
+                          return (
+                            <button
+                              type="button"
+                              data-testid="trigger-run_factory_round"
+                              disabled={isTriggerBusy || Boolean(factoryTrigger)}
+                              className={`recon-btn recon-btn-compact ${
+                                factoryTrigger ? `is-${factoryTrigger.status}` : ""
+                              }`}
+                              onClick={() =>
+                                void handleTrigger("run_factory_round", selectedFactory.slug)
+                              }
+                            >
+                              {factoryTrigger && (
+                                <span className="recon-dot" aria-hidden="true" />
+                              )}
+                              <span>
+                                {factoryTrigger
+                                  ? factoryTrigger.status === "running"
+                                    ? "Running…"
+                                    : "Queued…"
+                                  : "Run Recon"}
+                              </span>
+                            </button>
+                          );
+                        })()}
+                      </div>
+                    </div>
                     <div className="detail-head">
                       <div style={{ minWidth: 0 }}>
                         <div className="detail-title">
@@ -448,13 +669,39 @@ export function App() {
                         <div className="muted">{selectedFactory.status}</div>
                       </div>
                       <div className="detail-pills">
-                        <span className={`status-pill tone-${selSignal.tone}`}>
-                          <span aria-hidden="true">{selSignal.orb}</span>
-                          <span>{selSignal.label}</span>
+                        <span className={`status-pill tone-${selHealth.tone}`}>
+                          <span aria-hidden="true">{selHealth.orb}</span>
+                          <span>{selHealth.label}</span>
                         </span>
                         <span className="campus-pill">{selectedFactory.campus}</span>
                       </div>
                     </div>
+
+                    {selectedFactory.dirty_files > 0 && (
+                      <div className="item-box git-dirty-box">
+                        <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                          <strong style={{ fontSize: 14 }}>Loose Git State</strong>
+                          <span className="status-pill tone-ready">
+                            🟡 {selectedFactory.dirty_files} uncommitted
+                          </span>
+                        </div>
+                        {Array.isArray(selectedFactory.loose_files) &&
+                        selectedFactory.loose_files.length > 0 ? (
+                          <ul className="loose-files-list">
+                            {selectedFactory.loose_files.map((file) => (
+                              <li key={file}>
+                                <code>{file}</code>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <div className="muted">
+                            {selectedFactory.dirty_files} modified or untracked file(s) in working
+                            tree.
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     {pendingQueue.length > 0 && (
                       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -566,8 +813,13 @@ export function App() {
                   </section>
                   );
                 })()}
+              </>
+            )}
 
-                {state.snapshot.bulletin.length > 0 && (
+            {state &&
+              state.snapshot.factories.length > 0 &&
+              !selectedFactory &&
+              state.snapshot.bulletin.length > 0 && (
                   <section className="card">
                     <h2 className="section-label" style={{ margin: 0 }}>
                       Inbox Bulletin Highlights ({state.snapshot.bulletin.length})
@@ -601,8 +853,6 @@ export function App() {
                     })}
                   </section>
                 )}
-              </>
-            )}
           </>
         )}
 
@@ -744,7 +994,10 @@ export function App() {
         <button
           type="button"
           className={`nav-btn ${tab === "board" ? "active" : ""}`}
-          onClick={() => setTab("board")}
+          onClick={() => {
+            setTab("board");
+            setFocusedSlug(null);
+          }}
         >
           Board
         </button>
