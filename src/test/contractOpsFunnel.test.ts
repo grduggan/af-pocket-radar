@@ -441,4 +441,27 @@ describe("Contract-Ops Funnel Helpers", () => {
     expect(isLowOrStaleCard(cards[0])).toBe(true);
     expect(isLowOrStaleCard(cards[2])).toBe(false);
   });
+
+  it("routes INFO_ACTION / INFO_SETUP platform setup cards into dealReplies with INFO_SETUP workflow", () => {
+    const cards: PasteCard[] = [
+      {
+        id: "setup-contra",
+        card_type: "INFO_ACTION",
+        workflow_type: "INFO_SETUP",
+        company: "Contra",
+        role: "Wallet & Payout Setup",
+        title: "Contra — Wallet & Payout Setup",
+        url: "https://contra.com",
+        portal_url: "https://contra.com",
+        score: 82,
+        status: "INFO",
+        paste_pitch: "",
+        next_action: "Complete Contra wallet & payout setup so you're cleared to receive sprint payments.",
+      },
+    ];
+    expect(resolveCardWorkflowType(cards[0])).toBe("INFO_SETUP");
+    const { dealReplies, portalAssists } = partitionContractOpsCards(cards);
+    expect(dealReplies.map((c) => c.id)).toEqual(["setup-contra"]);
+    expect(portalAssists).toHaveLength(0);
+  });
 });

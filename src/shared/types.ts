@@ -35,8 +35,9 @@ export interface CardHistoryEntry {
 
 export interface PasteCard {
   id: string;
-  card_type?: "DEAL_REPLY" | "EMAIL_OUTREACH" | "PORTAL_ASSIST" | string;
-  workflow_type?: "EMAIL_REPLY" | "EMAIL_OUTREACH" | "PORTAL_PLATFORM" | "PORTAL_ASSIST" | string;
+  card_type?: "DEAL_REPLY" | "EMAIL_OUTREACH" | "PORTAL_ASSIST" | "INFO_ACTION" | string;
+  workflow_type?: "EMAIL_REPLY" | "EMAIL_OUTREACH" | "PORTAL_PLATFORM" | "PORTAL_ASSIST" | "INFO_SETUP" | string;
+  is_done?: boolean;
   tier_badge?: string;
   title: string;
   company: string;

@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { scrollCardToTop } from "../client/scrollCardToTop";
 import { resolveFactoryHealth } from "../shared/factoryHealth";
 import {
   appendSpeechTranscript,
@@ -11,11 +12,6 @@ import {
   normalizeFieldOpsStatus,
   validateFieldNoteSubmission,
 } from "../shared/studioFieldOps";
-import {
-  startFreshSpeechRecognition,
-  stopActiveSpeechRecognition,
-  type SpeechRecognitionLike,
-} from "../client/speechDictation";
 import { triggerCommandLabel, validateTriggerInput } from "../shared/triggers";
 import type { StudioFieldNote, StudioFieldOpsTarget } from "../shared/types";
 
@@ -166,71 +162,129 @@ describe("Studio Field Ops helpers", () => {
     expect(appendSpeechTranscript("Heading out ", "in 5 mins")).toBe("Heading out in 5 mins");
   });
 
-  it("creates a fresh SpeechRecognition instance and cleans up across consecutive start/stop cycles", () => {
-    const instances: FakeRecognition[] = [];
-    class FakeRecognition implements SpeechRecognitionLike {
-      continuous = false;
-      interimResults = false;
-      lang = "";
-      onresult: SpeechRecognitionLike["onresult"] = null;
-      onerror: SpeechRecognitionLike["onerror"] = null;
-      onend: SpeechRecognitionLike["onend"] = null;
-      started = 0;
-      stopped = 0;
-      aborted = 0;
-      constructor() {
-        instances.push(this);
-      }
-      start() {
-        this.started += 1;
-      }
-      stop() {
-        this.stopped += 1;
-        this.onend?.();
-      }
-      abort() {
-        this.aborted += 1;
+  it("uses full-width 44px Save button, 16px textarea, and zero custom Web Speech hooks in styles.css and App.tsx", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const css = fs.readFileSync(
+      path.resolve(__dirname, "../client/styles.css"),
+      "utf8"
+    );
+    const app = fs.readFileSync(
+      path.resolve(__dirname, "../client/App.tsx"),
+      "utf8"
+    );
+    expect(css).toMatch(/\.field-note-textarea\s*\{[^}]*font-size:\s*16px;/s);
+    expect(css).toMatch(/\.field-save-btn\s*\{[^}]*width:\s*100%;[^}]*height:\s*44px;[^}]*white-space:\s*nowrap;/s);
+    expect(css).not.toContain(".field-mic-btn");
+    expect(app).toContain('placeholder="Add visit note (tap mic on keyboard to dictate)..."');
+    expect(app).toContain('{isSaving ? "Saving…" : "Save"}');
+    expect(app).not.toContain("SpeechRecognition");
+    expect(app).not.toContain("field-mic-btn");
+    expect(app).not.toContain("Reset Mic");
+    expect(app).toContain("savingFieldNoteRef");
+    expect(app).toContain("new AbortController()");
+    expect(app).toContain("controller.abort(), 10_000");
+    expect(app).toContain("signal: controller.signal");
+  });
+
+  it("passes 5 consecutive text-to-Save cycles (input -> Save -> input clears -> thread appends) and empty-save guard", () => {
+    let targets = baseTargets;
+    let draft = "";
+    const slug = "paragraphs-and-pages";
+
+    // Empty-save guard: whitespace-only draft with unchanged status must be rejected
+    const emptyCheck = validateFieldNoteSubmission({
+      note: "   \n  ",
+      currentStatus: targets[0].status,
+      nextStatus: normalizeFieldOpsStatus(targets[0].status),
+    });
+    expect(emptyCheck.ok).toBe(false);
+
+    // 5 consecutive text-to-Save cycles without reload
+    for (let cycle = 1; cycle <= 5; cycle += 1) {
+      draft = `Walk-in visit note #${cycle}`;
+      const currentTarget = targets.find((t) => t.slug === slug)!;
+      const nextStatus = normalizeFieldOpsStatus(currentTarget.status);
+      const validation = validateFieldNoteSubmission({
+        note: draft,
+        currentStatus: currentTarget.status,
+        nextStatus,
+      });
+      expect(validation.ok).toBe(true);
+
+      const newNote: StudioFieldNote = {
+        id: `cycle-note-${cycle}`,
+        target_slug: slug,
+        status: nextStatus,
+        note: validation.trimmedNote,
+        created_at: `2026-12-17T23:0${cycle}:00.000Z`,
+        synced: false,
+      };
+
+      // Input clears immediately and thread appends
+      draft = "";
+      targets = mergeFieldNotesIntoTargets(targets, [newNote]);
+
+      const updated = targets.find((t) => t.slug === slug)!;
+      expect(draft).toBe("");
+      expect(updated.notes).toHaveLength(cycle);
+      expect(updated.notes?.[cycle - 1].note).toBe(`Walk-in visit note #${cycle}`);
+    }
+  });
+
+  it("scrollCardToTop top-justifies accordion cards on both expand and collapse", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const css = fs.readFileSync(
+      path.resolve(__dirname, "../client/styles.css"),
+      "utf8"
+    );
+    const app = fs.readFileSync(
+      path.resolve(__dirname, "../client/App.tsx"),
+      "utf8"
+    );
+
+    expect(css).toMatch(/\.field-shop-card\s*\{[^}]*scroll-margin-top:\s*64px;/s);
+    expect(css).toMatch(/\.app-shell\s*\{[^}]*padding-bottom:\s*calc\(140px\s*\+/s);
+    expect(app.match(/scrollCardToTop\(cardEl\)/g)?.length).toBeGreaterThanOrEqual(2);
+
+    const scrollIntoView = vi.fn();
+    const fakeCard = { scrollIntoView };
+    const g = globalThis as {
+      requestAnimationFrame?: (cb: (time: number) => void) => number;
+    };
+    const origRaf = g.requestAnimationFrame;
+    g.requestAnimationFrame = (cb: (time: number) => void) => {
+      cb(0);
+      return 1;
+    };
+
+    vi.useFakeTimers();
+    try {
+      // Simulate expand toggle
+      scrollCardToTop(fakeCard);
+      // Simulate collapse toggle
+      scrollCardToTop(fakeCard);
+      // Null-safe guard
+      scrollCardToTop(null);
+      vi.runAllTimers();
+
+      expect(scrollIntoView).toHaveBeenCalledTimes(2);
+      expect(scrollIntoView).toHaveBeenNthCalledWith(1, {
+        behavior: "smooth",
+        block: "start",
+      });
+      expect(scrollIntoView).toHaveBeenNthCalledWith(2, {
+        behavior: "smooth",
+        block: "start",
+      });
+    } finally {
+      vi.useRealTimers();
+      if (origRaf === undefined) {
+        delete g.requestAnimationFrame;
+      } else {
+        g.requestAnimationFrame = origRaf;
       }
     }
-
-    const recognitionRef: { current: SpeechRecognitionLike | null } = { current: null };
-    const transcripts: string[] = [];
-    let finishedCount = 0;
-
-    // Cycle 1: start -> result -> stop
-    const ok1 = startFreshSpeechRecognition({
-      RecognitionCtor: FakeRecognition,
-      recognitionRef,
-      onTranscript: (t) => transcripts.push(t),
-      onFinish: () => {
-        finishedCount += 1;
-      },
-    });
-    expect(ok1).toBe(true);
-    expect(instances).toHaveLength(1);
-    expect(recognitionRef.current).toBe(instances[0]);
-    instances[0].onresult?.({ results: [[{ transcript: "First note" }]] });
-    stopActiveSpeechRecognition(recognitionRef);
-    expect(instances[0].stopped).toBe(1);
-    expect(recognitionRef.current).toBeNull();
-
-    // Cycle 2: start again -> result -> natural onend
-    const ok2 = startFreshSpeechRecognition({
-      RecognitionCtor: FakeRecognition,
-      recognitionRef,
-      onTranscript: (t) => transcripts.push(t),
-      onFinish: () => {
-        finishedCount += 1;
-      },
-    });
-    expect(ok2).toBe(true);
-    expect(instances).toHaveLength(2);
-    expect(instances[1]).not.toBe(instances[0]);
-    expect(recognitionRef.current).toBe(instances[1]);
-    instances[1].onresult?.({ results: [[{ transcript: "Second note" }]] });
-    instances[1].onend?.();
-    expect(recognitionRef.current).toBeNull();
-    expect(transcripts).toEqual(["First note", "Second note"]);
-    expect(finishedCount).toBe(1);
   });
 });

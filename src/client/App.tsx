@@ -165,6 +165,7 @@ export function App() {
   const [contractOpsTab, setContractOpsTab] = useState<"deals" | "portals">("deals");
   const [coDrawerOpen, setCoDrawerOpen] = useState(false);
   const [expandedDealCardId, setExpandedDealCardId] = useState<string | null | undefined>(undefined);
+  const [expandedDoneCardId, setExpandedDoneCardId] = useState<string | null>(null);
   const [expandedReplyIds, setExpandedReplyIds] = useState<Record<string, boolean>>({});
   const [expandedHistoryIds, setExpandedHistoryIds] = useState<Record<string, boolean>>({});
   const [expandedHistoryEntryKeys, setExpandedHistoryEntryKeys] = useState<Record<string, boolean>>({});
@@ -1566,20 +1567,22 @@ export function App() {
                     )}
 
                     {selectedFactory.slug === "contract-ops" && (() => {
+                      const coAllCards = selectedFactory.paste_cards ?? [];
+                      const isSentDoneCard = (c: PasteCard): boolean => {
+                        if (tombstonedIds[c.id]) return false;
+                        const st = String(c.status || "").trim().toUpperCase();
+                        if (st === "CLOSED" || st === "PASSED") return false;
+                        const ev = state?.deal_reply_events?.[c.id];
+                        return Boolean(c.is_done || c.sent_at || st === "SENT_ACKED" || ev?.status === "sent");
+                      };
+                      const sentDoneDeals = coAllCards.filter(isSentDoneCard);
+                      const sentDoneIds = new Set(sentDoneDeals.map((c) => c.id));
                       const wave = selectedFactory.dispatch_wave;
                       const { dealReplies: rawDeals, portalAssists: rawPortals } = partitionContractOpsCards(
-                        selectedFactory.paste_cards
+                        coAllCards
                       );
-                      const visibleDeals = rawDeals.filter((c) => !tombstonedIds[c.id]);
-                      const dealReplies = visibleDeals.filter((c) => {
-                        const ev = state?.deal_reply_events?.[c.id];
-                        return !(c.sent_at || ev?.status === "sent");
-                      });
-                      const sentDoneDeals = visibleDeals.filter((c) => {
-                        const ev = state?.deal_reply_events?.[c.id];
-                        return Boolean(c.sent_at || ev?.status === "sent");
-                      });
-                      const portalAssists = rawPortals.filter((c) => !tombstonedIds[c.id]);
+                      const dealReplies = rawDeals.filter((c) => !tombstonedIds[c.id] && !sentDoneIds.has(c.id));
+                      const portalAssists = rawPortals.filter((c) => !tombstonedIds[c.id] && !sentDoneIds.has(c.id));
                       const deckCards = sortPocketRadarDeck([...dealReplies, ...portalAssists]).slice(0, 50);
                       const emailDeckCount = deckCards.filter((c) => {
                         const wf = resolveCardWorkflowType(c);
@@ -1754,7 +1757,6 @@ export function App() {
                                   const replyText = editedReplies[card.id] ?? baseReply;
                                   const isCardExpanded = resolvedExpandedDealId === card.id;
                                   const isComposerOpen = Boolean(expandedReplyIds[card.id]);
-                                  const isHistoryOpen = Boolean(expandedHistoryIds[card.id]);
                                   const isCopied = copiedCardId === card.id;
                                   const entityName = cleanDisplayText(card.company || card.title);
                                   const roleName = cleanDisplayText(card.role);
@@ -1763,8 +1765,10 @@ export function App() {
                                     card.next_action || card.assist_reason || ""
                                   );
                                   const workflowType = resolveCardWorkflowType(card);
+                                  const isInfoSetup = workflowType === "INFO_SETUP";
                                   const isEmailWorkflow =
                                     workflowType === "EMAIL_REPLY" || workflowType === "EMAIL_OUTREACH";
+                                  const badgeTone = isInfoSetup ? "info" : tone;
                                   const portalHref = card.portal_url || card.url || "";
                                   const hasPortalUrl = /^https?:\/\//i.test(portalHref);
                                   const outboxEv = state?.deal_reply_events?.[card.id];
@@ -1792,15 +1796,107 @@ export function App() {
                                       : isTimedOut
                                       ? "Bridge sync timed out — tap Retry or Copy"
                                       : "";
-                                  const historyList = Array.isArray(card.history) ? card.history : [];
-                                  const statusLabel = `${String(card.status || "WARM").toUpperCase()}${
-                                    dealValue ? ` · ${dealValue}` : ""
-                                  }`;
+                                  const statusLabel = isInfoSetup
+                                    ? "SETUP"
+                                    : `${String(card.status || "WARM").toUpperCase()}${
+                                        dealValue ? ` · ${dealValue}` : ""
+                                      }`;
+
+                                  const renderCardHistoryAccordion = (targetCard: PasteCard, cpName: string) => {
+                                    const entries = Array.isArray(targetCard.history) ? targetCard.history : [];
+                                    const historyExpanded = Boolean(expandedHistoryIds[targetCard.id]);
+                                    return (
+                                      <div className="co-history-wrap">
+                                        <button
+                                          type="button"
+                                          className="co-history-toggle"
+                                          aria-expanded={historyExpanded}
+                                          data-testid={`history-toggle-${targetCard.id}`}
+                                          onClick={() =>
+                                            setExpandedHistoryIds((prev) => ({
+                                              ...prev,
+                                              [targetCard.id]: !prev[targetCard.id],
+                                            }))
+                                          }
+                                        >
+                                          <span>History ({entries.length})</span>
+                                          <span aria-hidden="true">{historyExpanded ? "▾" : "▸"}</span>
+                                        </button>
+                                        {historyExpanded && (
+                                          <div
+                                            className="co-history-list"
+                                            data-testid={`history-list-${targetCard.id}`}
+                                          >
+                                            {entries.length === 0 ? (
+                                              <div className="muted" style={{ fontSize: 12 }}>
+                                                No touchpoints logged yet.
+                                              </div>
+                                            ) : (
+                                              entries.map((entry, idx) => {
+                                                const entryKey = `${targetCard.id}:${idx}`;
+                                                const isEntryOpen = Boolean(expandedHistoryEntryKeys[entryKey]);
+                                                const normDir = normalizeHistoryDirection(entry.direction);
+                                                const chLabel = formatHistoryChannelLabel(entry.channel);
+                                                const counterparty = cleanDisplayText(entry.counterparty || cpName);
+                                                const subject = cleanDisplayText(entry.subject || entry.summary);
+                                                const detail = cleanDisplayText(entry.detail || entry.summary);
+                                                return (
+                                                  <div key={idx} className="co-history-item">
+                                                    <button
+                                                      type="button"
+                                                      className="co-history-row"
+                                                      aria-expanded={isEntryOpen}
+                                                      data-testid={`history-row-${targetCard.id}-${idx}`}
+                                                      onClick={() =>
+                                                        setExpandedHistoryEntryKeys((prev) => ({
+                                                          ...prev,
+                                                          [entryKey]: !prev[entryKey],
+                                                        }))
+                                                      }
+                                                    >
+                                                      <div className="co-history-meta">
+                                                        <span
+                                                          className={`co-history-dir ${
+                                                            normDir === "INBOUND" ? "is-in" : "is-out"
+                                                          }`}
+                                                        >
+                                                          {normDir}
+                                                        </span>
+                                                        <span className="co-history-ch">{chLabel}</span>
+                                                        <span className="co-history-cp">{counterparty}</span>
+                                                        <span className="co-history-ts">{entry.timestamp}</span>
+                                                        <span className="co-history-chev" aria-hidden="true">
+                                                          {isEntryOpen ? "▾" : "▸"}
+                                                        </span>
+                                                      </div>
+                                                    </button>
+                                                    {isEntryOpen && (
+                                                      <div
+                                                        className="co-history-drawer"
+                                                        data-testid={`history-detail-${targetCard.id}-${idx}`}
+                                                      >
+                                                        {subject && (
+                                                          <div className="co-history-subject">{subject}</div>
+                                                        )}
+                                                        {detail && (
+                                                          <div className="co-history-detail">{detail}</div>
+                                                        )}
+                                                      </div>
+                                                    )}
+                                                  </div>
+                                                );
+                                              })
+                                            )}
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  };
 
                                   return (
                                     <div
                                       key={card.id}
-                                      className={`item-box field-shop-card co-card is-${tone} ${
+                                      className={`item-box field-shop-card co-card is-${badgeTone} ${
                                         isCardExpanded ? "is-expanded" : ""
                                       } ${isLowStale ? "is-low-stale" : ""}`}
                                       data-testid={`deal-card-${card.id}`}
@@ -1819,18 +1915,22 @@ export function App() {
                                         <div className="field-shop-head-left">
                                           <span
                                             className={`co-channel-badge ${
-                                              isEmailWorkflow
+                                              isInfoSetup
+                                                ? "co-channel-info"
+                                                : isEmailWorkflow
                                                 ? "co-channel-email"
                                                 : "co-channel-portal"
                                             }`}
                                             aria-label={
-                                              isEmailWorkflow
+                                              isInfoSetup
+                                                ? "Platform Account Setup"
+                                                : isEmailWorkflow
                                                 ? "Direct Email Reply"
                                                 : "Portal Copy & Paste"
                                             }
                                             data-testid={`deal-channel-${card.id}`}
                                           >
-                                            {isEmailWorkflow ? "✉️" : "🖥️"}
+                                            {isInfoSetup ? "ℹ️" : isEmailWorkflow ? "✉️" : "🖥️"}
                                           </span>
                                           <div className="field-shop-title-wrap">
                                             <span className="field-shop-name">{entityName}</span>
@@ -1849,7 +1949,7 @@ export function App() {
                                             </span>
                                           )}
                                           <span
-                                            className={`field-status-pill co-status-pill-${tone}`}
+                                            className={`field-status-pill co-status-pill-${badgeTone}`}
                                             data-testid="deal-value-pill"
                                           >
                                             {statusLabel}
@@ -1948,7 +2048,31 @@ export function App() {
                                                 </div>
                                               )}
                                               <div className="co-actions-row">
-                                              {isEmailWorkflow ? (
+                                              {isInfoSetup ? (
+                                                <>
+                                                  <button
+                                                    type="button"
+                                                    className="pill-btn pill-primary co-btn-grow"
+                                                    data-testid={`open-platform-${card.id}`}
+                                                    onClick={() => {
+                                                      if (hasPortalUrl) {
+                                                        window.open(portalHref, "_blank", "noopener,noreferrer");
+                                                      }
+                                                    }}
+                                                  >
+                                                    Open Platform
+                                                  </button>
+                                                  <button
+                                                    type="button"
+                                                    disabled={busyId === card.id}
+                                                    className="pill-btn"
+                                                    data-testid={`mark-done-${card.id}`}
+                                                    onClick={() => void handleDismissCard(card, "Done")}
+                                                  >
+                                                    Mark Done
+                                                  </button>
+                                                </>
+                                              ) : isEmailWorkflow ? (
                                                 <>
                                                   {isSending ? (
                                                     <span
@@ -2049,122 +2173,41 @@ export function App() {
                                             </>
                                           )}
 
-                                          <div className="co-lifecycle-row" data-testid={`lifecycle-row-${card.id}`}>
-                                            <button
-                                              type="button"
-                                              disabled={busyId === card.id}
-                                              className="pill-btn co-lifecycle-btn"
-                                              data-testid={`mark-replied-${card.id}`}
-                                              onClick={() => void handleDismissCard(card, "Mark Replied")}
-                                            >
-                                              Mark Replied
-                                            </button>
-                                            <button
-                                              type="button"
-                                              disabled={busyId === card.id}
-                                              className="pill-btn co-lifecycle-btn"
-                                              title="Hidden for 3 days — will resurface if no reply"
-                                              data-testid={`followup-3d-${card.id}`}
-                                              onClick={() => void handleDismissCard(card, "Follow Up 3d")}
-                                            >
-                                              Follow Up 3d
-                                            </button>
-                                            <button
-                                              type="button"
-                                              disabled={busyId === card.id}
-                                              className="pill-btn co-lifecycle-btn co-pass-btn"
-                                              data-testid={`pass-card-${card.id}`}
-                                              onClick={() => void handleDismissCard(card, "Pass")}
-                                            >
-                                              Pass
-                                            </button>
-                                          </div>
+                                          {!isInfoSetup && (
+                                            <div className="co-lifecycle-row" data-testid={`lifecycle-row-${card.id}`}>
+                                              <button
+                                                type="button"
+                                                disabled={busyId === card.id}
+                                                className="pill-btn co-lifecycle-btn"
+                                                data-testid={`mark-replied-${card.id}`}
+                                                onClick={() => void handleDismissCard(card, "Mark Replied")}
+                                              >
+                                                Mark Replied
+                                              </button>
+                                              <button
+                                                type="button"
+                                                disabled={busyId === card.id}
+                                                className="pill-btn co-lifecycle-btn"
+                                                title="Hidden for 3 days — will resurface if no reply"
+                                                data-testid={`followup-3d-${card.id}`}
+                                                onClick={() => void handleDismissCard(card, "Follow Up 3d")}
+                                              >
+                                                Follow Up 3d
+                                              </button>
+                                              <button
+                                                type="button"
+                                                disabled={busyId === card.id}
+                                                className="pill-btn co-lifecycle-btn co-pass-btn"
+                                                data-testid={`pass-card-${card.id}`}
+                                                onClick={() => void handleDismissCard(card, "Pass")}
+                                              >
+                                                Pass
+                                              </button>
+                                            </div>
+                                          )}
 
                                           {/* Expandable Bottom History (N) Accordion */}
-                                          <div className="co-history-wrap">
-                                            <button
-                                              type="button"
-                                              className="co-history-toggle"
-                                              aria-expanded={isHistoryOpen}
-                                              data-testid={`history-toggle-${card.id}`}
-                                              onClick={() =>
-                                                setExpandedHistoryIds((prev) => ({
-                                                  ...prev,
-                                                  [card.id]: !prev[card.id],
-                                                }))
-                                              }
-                                            >
-                                              <span>History ({historyList.length})</span>
-                                              <span aria-hidden="true">{isHistoryOpen ? "▾" : "▸"}</span>
-                                            </button>
-                                            {isHistoryOpen && (
-                                              <div
-                                                className="co-history-list"
-                                                data-testid={`history-list-${card.id}`}
-                                              >
-                                                {historyList.length === 0 ? (
-                                                  <div className="muted" style={{ fontSize: 12 }}>
-                                                    No touchpoints logged yet.
-                                                  </div>
-                                                ) : (
-                                                  historyList.map((entry, idx) => {
-                                                    const entryKey = `${card.id}:${idx}`;
-                                                    const isEntryOpen = Boolean(expandedHistoryEntryKeys[entryKey]);
-                                                    const normDir = normalizeHistoryDirection(entry.direction);
-                                                    const chLabel = formatHistoryChannelLabel(entry.channel);
-                                                    const counterparty = cleanDisplayText(entry.counterparty || entityName);
-                                                    const subject = cleanDisplayText(entry.subject || entry.summary);
-                                                    const detail = cleanDisplayText(entry.detail || entry.summary);
-                                                    return (
-                                                      <div key={idx} className="co-history-item">
-                                                        <button
-                                                          type="button"
-                                                          className="co-history-row"
-                                                          aria-expanded={isEntryOpen}
-                                                          data-testid={`history-row-${card.id}-${idx}`}
-                                                          onClick={() =>
-                                                            setExpandedHistoryEntryKeys((prev) => ({
-                                                              ...prev,
-                                                              [entryKey]: !prev[entryKey],
-                                                            }))
-                                                          }
-                                                        >
-                                                          <div className="co-history-meta">
-                                                            <span
-                                                              className={`co-history-dir ${
-                                                                normDir === "INBOUND" ? "is-in" : "is-out"
-                                                              }`}
-                                                            >
-                                                              {normDir}
-                                                            </span>
-                                                            <span className="co-history-ch">{chLabel}</span>
-                                                            <span className="co-history-cp">{counterparty}</span>
-                                                            <span className="co-history-ts">{entry.timestamp}</span>
-                                                            <span className="co-history-chev" aria-hidden="true">
-                                                              {isEntryOpen ? "▾" : "▸"}
-                                                            </span>
-                                                          </div>
-                                                        </button>
-                                                        {isEntryOpen && (
-                                                          <div
-                                                            className="co-history-drawer"
-                                                            data-testid={`history-detail-${card.id}-${idx}`}
-                                                          >
-                                                            {subject && (
-                                                              <div className="co-history-subject">{subject}</div>
-                                                            )}
-                                                            {detail && (
-                                                              <div className="co-history-detail">{detail}</div>
-                                                            )}
-                                                          </div>
-                                                        )}
-                                                      </div>
-                                                    );
-                                                  })
-                                                )}
-                                              </div>
-                                            )}
-                                          </div>
+                                          {renderCardHistoryAccordion(card, entityName)}
                                         </div>
                                       )}
                                     </div>
@@ -2182,19 +2225,163 @@ export function App() {
                                     const sentAtIso = card.sent_at || (outboxEv?.status === "sent" ? outboxEv.sent_at : undefined);
                                     const sentHHMM = formatSentTimeHHMM(sentAtIso);
                                     const entityName = cleanDisplayText(card.company || card.title);
+                                    const roleName = cleanDisplayText(card.role);
+                                    const nextAction = cleanDisplayText(card.next_action || card.assist_reason || "");
+                                    const sentPreview = cleanDisplayText(editedReplies[card.id] ?? card.guided_reply ?? card.paste_pitch ?? "");
+                                    const wf = resolveCardWorkflowType(card);
+                                    const isEmailWf = wf === "EMAIL_REPLY" || wf === "EMAIL_OUTREACH";
+                                    const isDoneExpanded = expandedDoneCardId === card.id;
+                                    const doneHistoryList = Array.isArray(card.history) ? card.history : [];
+                                    const isDoneHistoryOpen = Boolean(expandedHistoryIds[card.id]);
                                     return (
                                       <div
                                         key={card.id}
-                                        className="item-box co-done-row"
+                                        className={`item-box field-shop-card co-card co-card-done ${
+                                          isDoneExpanded ? "is-expanded" : ""
+                                        }`}
                                         data-testid={`done-card-${card.id}`}
                                       >
-                                        <span className="field-shop-name">{entityName}</span>
-                                        <span
-                                          className="co-sent-pill"
-                                          data-testid={`sent-pill-${card.id}`}
+                                        <button
+                                          type="button"
+                                          className="field-shop-header-btn"
+                                          aria-expanded={isDoneExpanded}
+                                          data-testid={`done-header-${card.id}`}
+                                          onClick={(e) => {
+                                            const cardEl = e.currentTarget.closest<HTMLElement>(".field-shop-card");
+                                            setExpandedDoneCardId(isDoneExpanded ? null : card.id);
+                                            scrollCardToTop(cardEl);
+                                          }}
                                         >
-                                          ✓ Sent{sentHHMM ? ` ${sentHHMM}` : ""}
-                                        </span>
+                                          <div className="field-shop-head-left">
+                                            <span
+                                              className={`co-channel-badge ${
+                                                isEmailWf ? "co-channel-email" : "co-channel-portal"
+                                              }`}
+                                              aria-label={isEmailWf ? "Direct Email Reply" : "Portal Copy & Paste"}
+                                            >
+                                              {isEmailWf ? "✉️" : "🖥️"}
+                                            </span>
+                                            <div className="field-shop-title-wrap">
+                                              <span className="field-shop-name">{entityName}</span>
+                                              {roleName && (
+                                                <span className="field-shop-city">{roleName}</span>
+                                              )}
+                                            </div>
+                                          </div>
+                                          <div className="field-shop-head-right">
+                                            <span
+                                              className="co-sent-pill"
+                                              data-testid={`sent-pill-${card.id}`}
+                                            >
+                                              ✓ Sent{sentHHMM ? ` ${sentHHMM}` : ""}
+                                            </span>
+                                            <span className="field-chevron" aria-hidden="true">
+                                              {isDoneExpanded ? "▾" : "▸"}
+                                            </span>
+                                          </div>
+                                        </button>
+
+                                        {isDoneExpanded && (
+                                          <div className="field-shop-body" data-testid={`done-body-${card.id}`}>
+                                            {nextAction && (
+                                              <div className="co-next-step" data-testid="done-next-action">
+                                                <span className="co-next-label">Next:</span> {nextAction}
+                                              </div>
+                                            )}
+                                            {sentPreview && (
+                                              <div className="item-box co-reply-preview" data-testid={`done-preview-${card.id}`}>
+                                                <div className="muted" style={{ fontSize: 11, fontWeight: 700, marginBottom: 4 }}>
+                                                  Sent Message Preview
+                                                </div>
+                                                <div>{sentPreview}</div>
+                                              </div>
+                                            )}
+                                            <div className="co-history-wrap">
+                                              <button
+                                                type="button"
+                                                className="co-history-toggle"
+                                                aria-expanded={isDoneHistoryOpen}
+                                                data-testid={`history-toggle-${card.id}`}
+                                                onClick={() =>
+                                                  setExpandedHistoryIds((prev) => ({
+                                                    ...prev,
+                                                    [card.id]: !prev[card.id],
+                                                  }))
+                                                }
+                                              >
+                                                <span>History ({doneHistoryList.length})</span>
+                                                <span aria-hidden="true">{isDoneHistoryOpen ? "▾" : "▸"}</span>
+                                              </button>
+                                              {isDoneHistoryOpen && (
+                                                <div
+                                                  className="co-history-list"
+                                                  data-testid={`history-list-${card.id}`}
+                                                >
+                                                  {doneHistoryList.length === 0 ? (
+                                                    <div className="muted" style={{ fontSize: 12 }}>
+                                                      No touchpoints logged yet.
+                                                    </div>
+                                                  ) : (
+                                                    doneHistoryList.map((entry, idx) => {
+                                                      const entryKey = `${card.id}:${idx}`;
+                                                      const isEntryOpen = Boolean(expandedHistoryEntryKeys[entryKey]);
+                                                      const normDir = normalizeHistoryDirection(entry.direction);
+                                                      const chLabel = formatHistoryChannelLabel(entry.channel);
+                                                      const counterparty = cleanDisplayText(entry.counterparty || entityName);
+                                                      const subject = cleanDisplayText(entry.subject || entry.summary);
+                                                      const detail = cleanDisplayText(entry.detail || entry.summary);
+                                                      return (
+                                                        <div key={idx} className="co-history-item">
+                                                          <button
+                                                            type="button"
+                                                            className="co-history-row"
+                                                            aria-expanded={isEntryOpen}
+                                                            data-testid={`history-row-${card.id}-${idx}`}
+                                                            onClick={() =>
+                                                              setExpandedHistoryEntryKeys((prev) => ({
+                                                                ...prev,
+                                                                [entryKey]: !prev[entryKey],
+                                                              }))
+                                                            }
+                                                          >
+                                                            <div className="co-history-meta">
+                                                              <span
+                                                                className={`co-history-dir ${
+                                                                  normDir === "INBOUND" ? "is-in" : "is-out"
+                                                                }`}
+                                                              >
+                                                                {normDir}
+                                                              </span>
+                                                              <span className="co-history-ch">{chLabel}</span>
+                                                              <span className="co-history-cp">{counterparty}</span>
+                                                              <span className="co-history-ts">{entry.timestamp}</span>
+                                                              <span className="co-history-chev" aria-hidden="true">
+                                                                {isEntryOpen ? "▾" : "▸"}
+                                                              </span>
+                                                            </div>
+                                                          </button>
+                                                          {isEntryOpen && (
+                                                            <div
+                                                              className="co-history-drawer"
+                                                              data-testid={`history-detail-${card.id}-${idx}`}
+                                                            >
+                                                              {subject && (
+                                                                <div className="co-history-subject">{subject}</div>
+                                                              )}
+                                                              {detail && (
+                                                                <div className="co-history-detail">{detail}</div>
+                                                              )}
+                                                            </div>
+                                                          )}
+                                                        </div>
+                                                      );
+                                                    })
+                                                  )}
+                                                </div>
+                                              )}
+                                            </div>
+                                          </div>
+                                        )}
                                       </div>
                                     );
                                   })}
@@ -2829,7 +3016,15 @@ export function App() {
 
             <section className="card">
               <h2 className="section-label" style={{ margin: 0 }}>
-                Completed Tasks Ledger ({(state?.completed ?? []).length} wins)
+                Completed Tasks Ledger ({(state?.completed ?? []).length + (
+                  (state?.snapshot.factories.find((f) => f.slug === "contract-ops")?.paste_cards ?? []).filter((c) => {
+                    if (tombstonedIds[c.id]) return false;
+                    const st = String(c.status || "").trim().toUpperCase();
+                    if (st === "CLOSED" || st === "PASSED") return false;
+                    const ev = state?.deal_reply_events?.[c.id];
+                    return Boolean(c.is_done || c.sent_at || st === "SENT_ACKED" || ev?.status === "sent");
+                  }).length
+                )} wins)
               </h2>
               <form onSubmit={handleLogWin} style={{ display: "flex", gap: 8 }}>
                 <input
@@ -2843,6 +3038,32 @@ export function App() {
                   Log
                 </button>
               </form>
+              {(state?.snapshot.factories.find((f) => f.slug === "contract-ops")?.paste_cards ?? [])
+                .filter((c) => {
+                  if (tombstonedIds[c.id]) return false;
+                  const st = String(c.status || "").trim().toUpperCase();
+                  if (st === "CLOSED" || st === "PASSED") return false;
+                  const ev = state?.deal_reply_events?.[c.id];
+                  return Boolean(c.is_done || c.sent_at || st === "SENT_ACKED" || ev?.status === "sent");
+                })
+                .map((c) => {
+                  const outboxEv = state?.deal_reply_events?.[c.id];
+                  const sentAtIso = c.sent_at || (outboxEv?.status === "sent" ? outboxEv.sent_at : undefined);
+                  const sentHHMM = formatSentTimeHHMM(sentAtIso);
+                  return (
+                    <div key={`co-done-${c.id}`} className="item-box" data-testid={`global-done-deal-${c.id}`}>
+                      <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                        <strong>✓ {cleanDisplayText(c.company || c.title)}</strong>
+                        <span className="muted ledger-date">
+                          {sentHHMM ? `Sent ${sentHHMM}` : "Sent"}
+                        </span>
+                      </div>
+                      <div className="muted">
+                        Contract Ops · {cleanDisplayText(c.role || c.title)}
+                      </div>
+                    </div>
+                  );
+                })}
               {(state?.completed ?? []).map((c) => (
                 <div key={c.id} className="item-box">
                   <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
@@ -2888,9 +3109,18 @@ export function App() {
         <button
           type="button"
           className={`nav-btn ${tab === "done" ? "active" : ""}`}
+          data-testid="nav-done"
           onClick={() => setTab("done")}
         >
-          Done ({(state?.completed ?? []).length})
+          Done ({(state?.completed ?? []).length + (
+            (state?.snapshot.factories.find((f) => f.slug === "contract-ops")?.paste_cards ?? []).filter((c) => {
+              if (tombstonedIds[c.id]) return false;
+              const st = String(c.status || "").trim().toUpperCase();
+              if (st === "CLOSED" || st === "PASSED") return false;
+              const ev = state?.deal_reply_events?.[c.id];
+              return Boolean(c.is_done || c.sent_at || st === "SENT_ACKED" || ev?.status === "sent");
+            }).length
+          )})
         </button>
       </nav>
     </div>

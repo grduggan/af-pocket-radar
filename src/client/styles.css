@@ -1449,9 +1449,10 @@ input, textarea, select, button {
   border: none;
   color: inherit;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 10px;
   text-align: left;
   cursor: pointer;
 }
@@ -1461,7 +1462,7 @@ input, textarea, select, button {
   align-items: center;
   gap: 10px;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 1 140px;
 }
 
 .field-priority-pill {
@@ -1503,7 +1504,9 @@ input, textarea, select, button {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .field-status-pill {
@@ -1511,7 +1514,9 @@ input, textarea, select, button {
   font-weight: 700;
   padding: 4px 9px;
   border-radius: 999px;
-  white-space: nowrap;
+  white-space: normal;
+  line-height: 1.25;
+  max-width: 100%;
   border: 1px solid var(--border);
 }
 
@@ -1889,6 +1894,12 @@ input, textarea, select, button {
   color: #fde68a;
 }
 
+.co-channel-info {
+  background: rgba(56, 189, 248, 0.18);
+  border: 1px solid rgba(56, 189, 248, 0.65);
+  color: #7dd3fc;
+}
+
 .co-status-pill-hot {
   background: rgba(239, 68, 68, 0.16);
   border-color: rgba(248, 113, 113, 0.55);
@@ -1901,10 +1912,32 @@ input, textarea, select, button {
   color: #fde68a;
 }
 
+.co-status-pill-info {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #bae6fd;
+}
+
 .co-status-pill-neutral {
   background: rgba(148, 163, 184, 0.16);
   border-color: rgba(148, 163, 184, 0.45);
   color: #e2e8f0;
+}
+
+.co-card.is-info {
+  border-color: rgba(56, 189, 248, 0.52);
+}
+
+.co-card.co-card-done {
+  border-color: rgba(100, 116, 139, 0.55);
+  background: rgba(15, 23, 42, 0.65);
+}
+
+.co-card-done .co-sent-pill {
+  flex: 0 0 auto;
+  min-height: 28px;
+  padding: 3px 10px;
+  font-size: 11px;
 }
 
 .co-composer-box {

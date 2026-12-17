@@ -120,7 +120,12 @@ const TERMINAL_CARD_STATUSES = new Set([
   "snoozed",
 ]);
 
-export type CardWorkflowType = "EMAIL_REPLY" | "EMAIL_OUTREACH" | "PORTAL_PLATFORM" | "PORTAL_ASSIST";
+export type CardWorkflowType =
+  | "EMAIL_REPLY"
+  | "EMAIL_OUTREACH"
+  | "PORTAL_PLATFORM"
+  | "PORTAL_ASSIST"
+  | "INFO_SETUP";
 
 export function resolveCardWorkflowType(
   card: Pick<PasteCard, "workflow_type" | "card_type" | "channel" | "imap_ref">
@@ -130,11 +135,15 @@ export function resolveCardWorkflowType(
     explicit === "EMAIL_REPLY" ||
     explicit === "EMAIL_OUTREACH" ||
     explicit === "PORTAL_PLATFORM" ||
-    explicit === "PORTAL_ASSIST"
+    explicit === "PORTAL_ASSIST" ||
+    explicit === "INFO_SETUP"
   ) {
     return explicit;
   }
   const cardType = String(card.card_type || "").trim().toUpperCase();
+  if (cardType === "INFO_ACTION") {
+    return "INFO_SETUP";
+  }
   if (cardType === "EMAIL_OUTREACH") {
     return "EMAIL_OUTREACH";
   }
@@ -244,7 +253,7 @@ export function partitionContractOpsCards(cards: readonly PasteCard[] | undefine
   for (const card of cards ?? []) {
     if (!isCardPending(card)) continue;
     const type = String(card.card_type || "PORTAL_ASSIST").trim().toUpperCase();
-    if (type === "DEAL_REPLY" || type === "EMAIL_OUTREACH") {
+    if (type === "DEAL_REPLY" || type === "EMAIL_OUTREACH" || type === "INFO_ACTION") {
       dealReplies.push(card);
     } else {
       portalAssists.push(card);
