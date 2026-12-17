@@ -1,4 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { scrollCardToTop } from "./scrollCardToTop";
+
+export { scrollCardToTop };
 import {
   applyFactoryOrder,
   cleanDisplayText,
@@ -24,7 +27,6 @@ import {
 } from "../shared/contractOpsFunnel";
 import { resolveQueueChoices } from "../shared/outbox";
 import {
-  appendSpeechTranscript,
   buildAppleMapsUrl,
   countOpenFieldOpsTargets,
   extractTelHref,
@@ -36,12 +38,6 @@ import {
   validateFieldNoteSubmission,
   type CanonicalFieldOpsStatus,
 } from "../shared/studioFieldOps";
-import {
-  startFreshSpeechRecognition,
-  stopActiveSpeechRecognition,
-  type SpeechRecognitionConstructor,
-  type SpeechRecognitionLike,
-} from "./speechDictation";
 import {
   findActiveTrigger,
   triggerCommandLabel,
@@ -172,6 +168,8 @@ export function App() {
   const [expandedHistoryEntryKeys, setExpandedHistoryEntryKeys] = useState<Record<string, boolean>>({});
   const [editedReplies, setEditedReplies] = useState<Record<string, string>>({});
   const [sendingCardIds, setSendingCardIds] = useState<Record<string, boolean>>({});
+  const [timedOutSendIds, setTimedOutSendIds] = useState<Record<string, boolean>>({});
+  const [dismissedErrorActionIds, setDismissedErrorActionIds] = useState<Record<string, boolean>>({});
   const [tombstonedIds, setTombstonedIds] = useState<Record<string, string>>(() => loadTombstones());
   const [copiedCardId, setCopiedCardId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -192,14 +190,7 @@ export function App() {
   const [fieldOpsFilter, setFieldOpsFilter] = useState<"all" | CanonicalFieldOpsStatus>("all");
   const [expandedShopSlug, setExpandedShopSlug] = useState<string | null>(null);
   const [fieldNoteDrafts, setFieldNoteDrafts] = useState<Record<string, string>>({});
-  const [fieldStatusDrafts, setFieldStatusDrafts] = useState<Record<string, CanonicalFieldOpsStatus>>({});
-  const [listeningShopSlug, setListeningShopSlug] = useState<string | null>(null);
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
-  const speechSupported = useMemo(() => {
-    if (typeof window === "undefined") return false;
-    const w = window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown };
-    return Boolean(w.SpeechRecognition || w.webkitSpeechRecognition);
-  }, []);
+  const savingFieldNoteRef = useRef<string | null>(null);
   const dragMetaRef = useRef<{
     slug: string;
     startX: number;
@@ -279,6 +270,45 @@ export function App() {
   useEffect(() => {
     void checkAuth();
   }, [checkAuth]);
+
+  // Poll /api/state every 5s while any deal reply is queued, and enforce a 90s client timeout
+  useEffect(() => {
+    const events = state?.deal_reply_events ?? {};
+    const queuedEntries = Object.entries(events).filter(([, ev]) => ev?.status === "queued");
+    const hasLocalSending = Object.values(sendingCardIds).some(Boolean);
+    if (queuedEntries.length === 0 && !hasLocalSending) return;
+
+    const BRIDGE_SEND_TIMEOUT_MS = 90_000;
+    const checkTimeouts = () => {
+      const now = Date.now();
+      const newlyTimedOut: string[] = [];
+      for (const [cardId, ev] of queuedEntries) {
+        const createdMs = Date.parse(ev.created_at || "");
+        if (!Number.isNaN(createdMs) && now - createdMs >= BRIDGE_SEND_TIMEOUT_MS && !timedOutSendIds[cardId]) {
+          newlyTimedOut.push(cardId);
+        }
+      }
+      if (newlyTimedOut.length > 0) {
+        setTimedOutSendIds((prev) => {
+          const next = { ...prev };
+          for (const id of newlyTimedOut) next[id] = true;
+          return next;
+        });
+        setSendingCardIds((prev) => {
+          const next = { ...prev };
+          for (const id of newlyTimedOut) next[id] = false;
+          return next;
+        });
+      }
+    };
+
+    checkTimeouts();
+    const timer = window.setInterval(() => {
+      checkTimeouts();
+      void loadState();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [state?.deal_reply_events, sendingCardIds, timedOutSendIds, loadState]);
 
   const bannerTimerRef = useRef<number | null>(null);
   const showBanner = useCallback((msg: string) => {
@@ -478,8 +508,21 @@ export function App() {
       window.setTimeout(() => setStatusBanner(""), 2400);
       return;
     }
+    const priorActionId = state?.deal_reply_events?.[card.id]?.action_id;
+    if (priorActionId) {
+      setDismissedErrorActionIds((prev) => ({ ...prev, [priorActionId]: true }));
+    }
+    setState((prev) => {
+      if (!prev?.deal_reply_events?.[card.id] || prev.deal_reply_events[card.id]?.status !== "failed") {
+        return prev;
+      }
+      const nextEvents = { ...prev.deal_reply_events };
+      delete nextEvents[card.id];
+      return { ...prev, deal_reply_events: nextEvents };
+    });
     const actionId = `send-${card.id}-${Date.now()}`;
     setExpandedReplyIds((prev) => ({ ...prev, [card.id]: false }));
+    setTimedOutSendIds((prev) => ({ ...prev, [card.id]: false }));
     setSendingCardIds((prev) => ({ ...prev, [card.id]: true }));
     try {
       const res = await fetch("/api/deal-reply/send", {
@@ -500,6 +543,7 @@ export function App() {
       };
       if (res.ok && data.ok) {
         if (data.state) setState(data.state);
+        setSendingCardIds((prev) => ({ ...prev, [card.id]: false }));
         setStatusBanner("Email queued for send");
       } else {
         setSendingCardIds((prev) => ({ ...prev, [card.id]: false }));
@@ -610,8 +654,8 @@ export function App() {
 
   const handleSaveFieldNote = async (target: StudioFieldOpsTarget) => {
     const lockKey = `field-note:${target.slug}`;
-    if (busyId === lockKey) return;
-    const nextStatus = fieldStatusDrafts[target.slug] ?? normalizeFieldOpsStatus(target.status);
+    if (savingFieldNoteRef.current === lockKey || busyId === lockKey) return;
+    const nextStatus = normalizeFieldOpsStatus(target.status);
     const validation = validateFieldNoteSubmission({
       note: fieldNoteDrafts[target.slug],
       currentStatus: target.status,
@@ -619,7 +663,9 @@ export function App() {
     });
     if (!validation.ok) return;
 
+    savingFieldNoteRef.current = lockKey;
     setBusyId(lockKey);
+    const previousDraft = fieldNoteDrafts[target.slug] ?? "";
     const noteText = validation.trimmedNote;
     const newNote: StudioFieldNote = {
       id: typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : `fn-${Date.now()}`,
@@ -644,11 +690,14 @@ export function App() {
       };
     });
 
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 10_000);
     try {
       const res = await fetch("/api/studio/field-ops/note", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "same-origin",
+        signal: controller.signal,
         body: JSON.stringify({
           id: newNote.id,
           target_slug: newNote.target_slug,
@@ -669,42 +718,18 @@ export function App() {
         setStatusBanner(data.error || "Failed to save field note");
       }
       window.setTimeout(() => setStatusBanner(""), 2600);
-    } catch {
-      setStatusBanner("Network error saving field note");
+    } catch (err) {
+      setFieldNoteDrafts((prev) => (prev[target.slug] ? prev : { ...prev, [target.slug]: previousDraft }));
+      const isTimeout = err instanceof DOMException && err.name === "AbortError";
+      setStatusBanner(isTimeout ? "Save timed out — tap Save to retry" : "Network error saving field note");
       window.setTimeout(() => setStatusBanner(""), 2600);
     } finally {
-      setBusyId(null);
+      window.clearTimeout(timeoutId);
+      if (savingFieldNoteRef.current === lockKey) {
+        savingFieldNoteRef.current = null;
+      }
+      setBusyId((curr) => (curr === lockKey ? null : curr));
     }
-  };
-
-  const handleToggleDictation = (slug: string) => {
-    if (listeningShopSlug === slug) {
-      stopActiveSpeechRecognition(recognitionRef);
-      setListeningShopSlug(null);
-      return;
-    }
-    const w = window as unknown as {
-      SpeechRecognition?: SpeechRecognitionConstructor;
-      webkitSpeechRecognition?: SpeechRecognitionConstructor;
-    };
-    const RecognitionCtor = w.SpeechRecognition || w.webkitSpeechRecognition;
-    if (!RecognitionCtor) return;
-
-    const baseDraft = (fieldNoteDrafts[slug] ?? "").trimEnd();
-    setListeningShopSlug(slug);
-    startFreshSpeechRecognition({
-      RecognitionCtor,
-      recognitionRef,
-      onTranscript: (transcript) => {
-        setFieldNoteDrafts((prev) => ({
-          ...prev,
-          [slug]: appendSpeechTranscript(baseDraft, transcript),
-        }));
-      },
-      onFinish: () => {
-        setListeningShopSlug((curr) => (curr === slug ? null : curr));
-      },
-    });
   };
 
   const handleQueuePrompt = async (e: React.FormEvent) => {
@@ -1206,9 +1231,10 @@ export function App() {
                             <button
                               type="button"
                               className="compact-back-btn"
+                              aria-label="Back to Studio"
                               onClick={() => setStudioSubApp("grid")}
                             >
-                              ← Studio
+                              «
                             </button>
                             <h2 className="studio-topbar-title">Studio / Field Ops</h2>
                           </>
@@ -1217,9 +1243,10 @@ export function App() {
                             <button
                               type="button"
                               className="compact-back-btn"
+                              aria-label="Back to Home"
                               onClick={() => setFocusedSlug(null)}
                             >
-                              ← Home
+                              «
                             </button>
                             <h2 className="studio-topbar-title">
                               <span aria-hidden="true">{selBadge}</span>
@@ -1572,24 +1599,37 @@ export function App() {
                         <div className="co-shell" data-testid="contract-ops-view">
                           {/* P0.2: Single Compact Collapsible Contract Ops Bar (Collapsed by Default) */}
                           <div className="co-drawer" data-testid="co-collapsible-bar">
-                            <button
-                              type="button"
-                              className="co-drawer-toggle"
-                              aria-expanded={coDrawerOpen}
-                              data-testid="co-drawer-toggle"
-                              onClick={() => setCoDrawerOpen((prev) => !prev)}
-                            >
-                              <div className="co-drawer-title-row">
-                                <span className="co-drawer-title">Contract Ops</span>
-                                <span className="co-drawer-pills">
-                                  {dealReplies.length} Deals · {statusStrip.buffer} Buffer · Next{" "}
-                                  {statusStrip.nextWave.replace(" PST", "")}
+                            <div className="co-drawer-header">
+                              <button
+                                type="button"
+                                className="co-drawer-toggle"
+                                aria-expanded={coDrawerOpen}
+                                data-testid="co-drawer-toggle"
+                                onClick={() => setCoDrawerOpen((prev) => !prev)}
+                              >
+                                <div className="co-drawer-title-row">
+                                  <span className="co-drawer-title">Contract Ops</span>
+                                  <span className="co-drawer-pills">
+                                    {dealReplies.length} Deals · {statusStrip.buffer} Buffer · Next{" "}
+                                    {statusStrip.nextWave.replace(" PST", "")}
+                                  </span>
+                                </div>
+                                <span className="co-drawer-chevron" aria-hidden="true">
+                                  {coDrawerOpen ? "▾" : "▸"}
                                 </span>
-                              </div>
-                              <span className="co-drawer-chevron" aria-hidden="true">
-                                {coDrawerOpen ? "▾" : "▸"}
-                              </span>
-                            </button>
+                              </button>
+                              <button
+                                type="button"
+                                className={`co-drawer-refresh-btn${refreshing ? " is-spinning" : ""}`}
+                                aria-label="Refresh Contract Ops state"
+                                title="Refresh / Sync"
+                                data-testid="co-refresh-btn"
+                                disabled={refreshing}
+                                onClick={() => void handleRefresh()}
+                              >
+                                <span aria-hidden="true">↻</span>
+                              </button>
+                            </div>
 
                             {coDrawerOpen && (
                               <div className="co-drawer-body" data-testid="co-drawer-body">
@@ -1718,9 +1758,30 @@ export function App() {
                                   const portalHref = card.portal_url || card.url || "";
                                   const hasPortalUrl = /^https?:\/\//i.test(portalHref);
                                   const outboxEv = state?.deal_reply_events?.[card.id];
-                                  const isSending = Boolean(
-                                    sendingCardIds[card.id] || outboxEv?.status === "queued"
+                                  const createdMs = outboxEv?.created_at ? Date.parse(outboxEv.created_at) : NaN;
+                                  const isTimedOut = Boolean(
+                                    outboxEv?.status === "queued" &&
+                                      (timedOutSendIds[card.id] ||
+                                        (!Number.isNaN(createdMs) && Date.now() - createdMs >= 90_000))
                                   );
+                                  const isSending = Boolean(
+                                    !isTimedOut &&
+                                      (sendingCardIds[card.id] || outboxEv?.status === "queued")
+                                  );
+                                  const isStalePortalErrorOnEmail = Boolean(
+                                    workflowType === "EMAIL_REPLY" &&
+                                      outboxEv?.status === "failed" &&
+                                      /open portal/i.test(outboxEv.error || "")
+                                  );
+                                  const isErrorDismissed = Boolean(
+                                    outboxEv?.action_id && dismissedErrorActionIds[outboxEv.action_id]
+                                  );
+                                  const sendFailedReason =
+                                    outboxEv?.status === "failed" && !isStalePortalErrorOnEmail && !isErrorDismissed
+                                      ? outboxEv.error || "Bridge dispatch failed — tap Retry or Copy"
+                                      : isTimedOut
+                                      ? "Bridge sync timed out — tap Retry or Copy"
+                                      : "";
                                   const historyList = Array.isArray(card.history) ? card.history : [];
                                   const statusLabel = `${String(card.status || "WARM").toUpperCase()}${
                                     dealValue ? ` · ${dealValue}` : ""
@@ -1739,9 +1800,11 @@ export function App() {
                                         className="field-shop-header-btn"
                                         aria-expanded={isCardExpanded}
                                         data-testid={`deal-header-${card.id}`}
-                                        onClick={() =>
-                                          setExpandedDealCardId(isCardExpanded ? null : card.id)
-                                        }
+                                        onClick={(e) => {
+                                          const cardEl = e.currentTarget.closest<HTMLElement>(".field-shop-card");
+                                          setExpandedDealCardId(isCardExpanded ? null : card.id);
+                                          scrollCardToTop(cardEl);
+                                        }}
                                       >
                                         <div className="field-shop-head-left">
                                           <span
@@ -1856,7 +1919,17 @@ export function App() {
                                               </div>
                                             </div>
                                           ) : (
-                                            <div className="co-actions-row">
+                                            <>
+                                              {sendFailedReason && (
+                                                <div
+                                                  className="co-send-error-banner"
+                                                  role="alert"
+                                                  data-testid={`send-error-${card.id}`}
+                                                >
+                                                  {sendFailedReason}
+                                                </div>
+                                              )}
+                                              <div className="co-actions-row">
                                               {workflowType === "EMAIL_REPLY" ? (
                                                 <>
                                                   {isSending ? (
@@ -1872,12 +1945,18 @@ export function App() {
                                                       type="button"
                                                       className="pill-btn pill-primary co-btn-grow"
                                                       data-testid={`send-email-${card.id}`}
-                                                      onClick={() =>
+                                                      onClick={() => {
+                                                        if (outboxEv?.status === "failed" && outboxEv.action_id) {
+                                                          setDismissedErrorActionIds((prev) => ({
+                                                            ...prev,
+                                                            [outboxEv.action_id]: true,
+                                                          }));
+                                                        }
                                                         setExpandedReplyIds((prev) => ({
                                                           ...prev,
                                                           [card.id]: true,
-                                                        }))
-                                                      }
+                                                        }));
+                                                      }}
                                                     >
                                                       Send Email
                                                     </button>
@@ -1887,12 +1966,18 @@ export function App() {
                                                     className="pill-btn"
                                                     aria-expanded={isComposerOpen}
                                                     data-testid={`toggle-preview-${card.id}`}
-                                                    onClick={() =>
+                                                    onClick={() => {
+                                                      if (outboxEv?.status === "failed" && outboxEv.action_id) {
+                                                        setDismissedErrorActionIds((prev) => ({
+                                                          ...prev,
+                                                          [outboxEv.action_id]: true,
+                                                        }));
+                                                      }
                                                       setExpandedReplyIds((prev) => ({
                                                         ...prev,
                                                         [card.id]: true,
-                                                      }))
-                                                    }
+                                                      }));
+                                                    }}
                                                   >
                                                     Edit / Preview
                                                   </button>
@@ -1942,7 +2027,8 @@ export function App() {
                                                   </button>
                                                 </>
                                               )}
-                                            </div>
+                                              </div>
+                                            </>
                                           )}
 
                                           <div className="co-lifecycle-row" data-testid={`lifecycle-row-${card.id}`}>
@@ -2228,19 +2314,17 @@ export function App() {
                                 {filteredTargets.map((target) => {
                                   const isExpanded = expandedShopSlug === target.slug;
                                   const canonicalStatus = normalizeFieldOpsStatus(target.status);
-                                  const draftStatus = fieldStatusDrafts[target.slug] ?? canonicalStatus;
                                   const draftNote = fieldNoteDrafts[target.slug] ?? "";
                                   const telHref = extractTelHref(target.phone);
                                   const mapsUrl = buildAppleMapsUrl(target.address);
                                   const notesList = (target.notes ?? []).filter(
                                     (n) => String(n.note ?? "").trim().length > 0
                                   );
-                                  const isListening = listeningShopSlug === target.slug;
                                   const isSaving = busyId === `field-note:${target.slug}`;
                                   const canSave = validateFieldNoteSubmission({
                                     note: draftNote,
                                     currentStatus: canonicalStatus,
-                                    nextStatus: draftStatus,
+                                    nextStatus: canonicalStatus,
                                   }).ok;
 
                                   return (
@@ -2253,13 +2337,15 @@ export function App() {
                                         type="button"
                                         className="field-shop-header-btn"
                                         aria-expanded={isExpanded}
-                                        onClick={() =>
-                                          setExpandedShopSlug(isExpanded ? null : target.slug)
-                                        }
+                                        onClick={(e) => {
+                                          const cardEl = e.currentTarget.closest<HTMLElement>(".field-shop-card");
+                                          setExpandedShopSlug(isExpanded ? null : target.slug);
+                                          scrollCardToTop(cardEl);
+                                        }}
                                       >
                                         <div className="field-shop-head-left">
                                           <span className="field-priority-pill">
-                                            P{target.priority}
+                                            {target.priority}
                                           </span>
                                           <div className="field-shop-title-wrap">
                                             <span className="field-shop-name">{target.shop_name}</span>
@@ -2267,9 +2353,6 @@ export function App() {
                                           </div>
                                         </div>
                                         <div className="field-shop-head-right">
-                                          <span className={`field-status-pill status-${canonicalStatus}`}>
-                                            {fieldOpsStatusLabel(target.status)}
-                                          </span>
                                           <span className="field-chevron" aria-hidden="true">
                                             {isExpanded ? "▾" : "▸"}
                                           </span>
@@ -2314,31 +2397,6 @@ export function App() {
                                             )}
                                           </div>
 
-                                          <div className="field-status-selector">
-                                            <div className="section-label" style={{ margin: 0 }}>
-                                              Visit Status
-                                            </div>
-                                            <div className="pill-row">
-                                              {FIELD_OPS_STATUS_OPTIONS.map((opt) => (
-                                                <button
-                                                  key={opt.value}
-                                                  type="button"
-                                                  className={`pill-btn field-status-choice ${
-                                                    draftStatus === opt.value ? "selected" : ""
-                                                  }`}
-                                                  onClick={() =>
-                                                    setFieldStatusDrafts((prev) => ({
-                                                      ...prev,
-                                                      [target.slug]: opt.value,
-                                                    }))
-                                                  }
-                                                >
-                                                  {opt.label}
-                                                </button>
-                                              ))}
-                                            </div>
-                                          </div>
-
                                           {notesList.length > 0 && (
                                             <div className="field-notes-thread" data-testid="field-notes-thread">
                                               {notesList.map((n) => (
@@ -2356,7 +2414,7 @@ export function App() {
                                             <textarea
                                               className="field-note-textarea"
                                               rows={2}
-                                              placeholder="Add visit note, buyer name, follow-up…"
+                                              placeholder="Add visit note (tap mic on keyboard to dictate)..."
                                               value={draftNote}
                                               onChange={(e) => {
                                                 const val = e.target.value;
@@ -2368,36 +2426,15 @@ export function App() {
                                                 e.target.style.height = `${Math.min(e.target.scrollHeight, 160)}px`;
                                               }}
                                             />
-                                            <div className="field-composer-actions">
-                                              <button
-                                                type="button"
-                                                className={`field-mic-btn ${isListening ? "is-listening" : ""}`}
-                                                aria-label={isListening ? "Stop voice dictation" : "Start voice dictation"}
-                                                disabled={!speechSupported}
-                                                title={
-                                                  speechSupported
-                                                    ? "Dictate field note"
-                                                    : "Tip: tap the mic key on your iOS keyboard"
-                                                }
-                                                onClick={() => handleToggleDictation(target.slug)}
-                                              >
-                                                <span>🎙️</span>
-                                                {isListening && <span className="mic-pulse-label">Listening…</span>}
-                                              </button>
-                                              <button
-                                                type="button"
-                                                className="primary-btn field-save-btn"
-                                                disabled={isSaving || !canSave}
-                                                onClick={() => void handleSaveFieldNote(target)}
-                                              >
-                                                {isSaving ? "Saving…" : "Save Note / Update"}
-                                              </button>
-                                            </div>
-                                            {!speechSupported && (
-                                              <div className="muted" style={{ fontSize: 12 }}>
-                                                Tip: tap the mic key on your iOS keyboard
-                                              </div>
-                                            )}
+                                            <button
+                                              type="button"
+                                              className="primary-btn field-save-btn"
+                                              aria-busy={isSaving ? "true" : undefined}
+                                              disabled={isSaving || !canSave}
+                                              onClick={() => void handleSaveFieldNote(target)}
+                                            >
+                                              {isSaving ? "Saving…" : "Save"}
+                                            </button>
                                           </div>
                                         </div>
                                       )}

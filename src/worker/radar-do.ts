@@ -148,7 +148,7 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
     `);
 
     const purgedFlag = this.sql
-      .exec<{ value: string }>("SELECT value FROM kv_store WHERE key = 'field_notes_purged_v2'")
+      .exec<{ value: string }>("SELECT value FROM kv_store WHERE key = 'field_notes_purged_v3'")
       .toArray();
     if (!purgedFlag.length) {
       this.sql.exec(`
@@ -158,7 +158,50 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
           AND rowid NOT IN (
             SELECT MIN(rowid) FROM field_notes WHERE TRIM(note) != '' GROUP BY target_slug, TRIM(note)
           );
-        INSERT OR REPLACE INTO kv_store (key, value, updated_at) VALUES ('field_notes_purged_v2', '1', datetime('now'));
+        INSERT OR REPLACE INTO kv_store (key, value, updated_at) VALUES ('field_notes_purged_v3', '1', datetime('now'));
+      `);
+    }
+
+    const purgedV4 = this.sql
+      .exec<{ value: string }>("SELECT value FROM kv_store WHERE key = 'field_notes_purged_v4'")
+      .toArray();
+    if (!purgedV4.length) {
+      this.sql.exec(`
+        DELETE FROM field_notes WHERE id = '920d3d88-f580-4c2f-8239-c9dd55f8c941';
+        DELETE FROM field_notes
+        WHERE TRIM(note) != ''
+          AND rowid NOT IN (
+            SELECT MIN(rowid) FROM field_notes WHERE TRIM(note) != '' GROUP BY target_slug, TRIM(note)
+          );
+        INSERT OR REPLACE INTO kv_store (key, value, updated_at) VALUES ('field_notes_purged_v4', '1', datetime('now'));
+      `);
+    }
+
+    const purgedV5 = this.sql
+      .exec<{ value: string }>("SELECT value FROM kv_store WHERE key = 'field_notes_purged_v5'")
+      .toArray();
+    if (!purgedV5.length) {
+      this.sql.exec(`
+        DELETE FROM field_notes
+        WHERE note LIKE 'Voice cycle % verified%';
+        INSERT OR REPLACE INTO kv_store (key, value, updated_at) VALUES ('field_notes_purged_v5', '1', datetime('now'));
+      `);
+    }
+
+    const purgedV6 = this.sql
+      .exec<{ value: string }>("SELECT value FROM kv_store WHERE key = 'field_notes_purged_v6'")
+      .toArray();
+    if (!purgedV6.length) {
+      this.sql.exec(`
+        DELETE FROM field_notes
+        WHERE note = 'Testing 123'
+           OR note = 'OK testing again'
+           OR note = 'Next test'
+           OR note LIKE 'OK hopefully this is the final test%'
+           OR note LIKE 'Using the iOS microphone%'
+           OR note LIKE 'Now I''m using the iOS microphone%'
+           OR note LIKE 'Voice cycle % verified%';
+        INSERT OR REPLACE INTO kv_store (key, value, updated_at) VALUES ('field_notes_purged_v6', '1', datetime('now'));
       `);
     }
   }
@@ -696,6 +739,18 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       if (snap.queues && typeof snap.queues === "object") {
         this.upsertQueues(snap.queues);
       }
+      // Self-heal: clear stale failed outbox errors when a card upgrades to EMAIL_REPLY on fresh snapshot push.
+      const coFac = snap.factories.find((f) => f.slug === "contract-ops");
+      if (coFac && Array.isArray(coFac.paste_cards)) {
+        for (const card of coFac.paste_cards) {
+          if (String(card.workflow_type || "").toUpperCase() === "EMAIL_REPLY" && card.id) {
+            this.sql.exec(
+              `DELETE FROM deal_reply_outbox WHERE card_id = ? AND status = 'failed'`,
+              card.id
+            );
+          }
+        }
+      }
       return jsonResponse({
         ok: true,
         factories: snap.factories.length,
@@ -936,6 +991,10 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       }
       const now = new Date().toISOString();
       this.sql.exec(
+        `DELETE FROM deal_reply_outbox WHERE card_id = ? AND status = 'failed'`,
+        card_id
+      );
+      this.sql.exec(
         `INSERT INTO deal_reply_outbox (action_id, card_id, imap_ref, edited_body, status, created_at)
          VALUES (?, ?, ?, ?, 'queued', ?)`,
         action_id,
@@ -1118,6 +1177,49 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       }
       const note = validation.trimmedNote;
       const createdAt = String(body.created_at ?? "").trim() || new Date().toISOString();
+      const createdMs = Date.parse(createdAt);
+
+      const recentMatches = this.sql
+        .exec<{
+          id: string;
+          target_slug: string;
+          status: string;
+          note: string;
+          created_at: string;
+          synced: number;
+        }>(
+          `SELECT id, target_slug, status, note, created_at, synced
+           FROM field_notes
+           WHERE target_slug = ? AND TRIM(note) = ?
+           ORDER BY created_at DESC
+           LIMIT 1`,
+          targetSlug,
+          note
+        )
+        .toArray();
+
+      if (recentMatches.length > 0) {
+        const existing = recentMatches[0];
+        const existingMs = Date.parse(existing.created_at);
+        if (
+          Number.isFinite(createdMs) &&
+          Number.isFinite(existingMs) &&
+          Math.abs(createdMs - existingMs) <= 10_000
+        ) {
+          const existingNote: StudioFieldNote = {
+            id: existing.id,
+            target_slug: existing.target_slug,
+            status: existing.status,
+            note: existing.note,
+            created_at: existing.created_at,
+            synced: Boolean(existing.synced),
+          };
+          return jsonResponse(
+            { ok: true, deduplicated: true, note: existingNote, state: this.loadState() },
+            200
+          );
+        }
+      }
 
       this.sql.exec(
         `INSERT OR IGNORE INTO field_notes (id, target_slug, status, note, created_at, synced)
