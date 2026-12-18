@@ -664,35 +664,60 @@ export function resolveExecTelemetryBoard(params: {
     const t = resolveTier(c);
     computedTiers[t] += 1;
   }
-  const tierCounts: ContractOpsTierCounts = funnel?.tier_counts
-    ? {
-        T4_150_PLUS: Number(funnel.tier_counts.T4_150_PLUS ?? computedTiers.T4_150_PLUS) || 0,
-        T3_115_149: Number(funnel.tier_counts.T3_115_149 ?? computedTiers.T3_115_149) || 0,
-        T2_90_114: Number(funnel.tier_counts.T2_90_114 ?? computedTiers.T2_90_114) || 0,
-        T1_75_89: Number(funnel.tier_counts.T1_75_89 ?? computedTiers.T1_75_89) || 0,
-      }
-    : computedTiers;
+  const hasCanonicalCards = deckCards.length > 0 || sentDoneDeals.length > 0;
+  const tierCounts: ContractOpsTierCounts = hasCanonicalCards
+    ? computedTiers
+    : funnel?.tier_counts
+      ? {
+          T4_150_PLUS: Number(funnel.tier_counts.T4_150_PLUS ?? computedTiers.T4_150_PLUS) || 0,
+          T3_115_149: Number(funnel.tier_counts.T3_115_149 ?? computedTiers.T3_115_149) || 0,
+          T2_90_114: Number(funnel.tier_counts.T2_90_114 ?? computedTiers.T2_90_114) || 0,
+          T1_75_89: Number(funnel.tier_counts.T1_75_89 ?? computedTiers.T1_75_89) || 0,
+        }
+      : computedTiers;
 
   const computedNext = deckCards.filter((c) => resolveCardTurnState(c) === "NEXT").length;
   const computedWait = sentDoneDeals.filter(
     (c) => resolveCardTurnState(c) === "WAIT" && !c.is_done && !c.sent_at
   ).length;
   const computedDone = sentDoneDeals.filter(
-    (c) => Boolean(c.is_done || c.sent_at || String(c.status || "").toUpperCase() === "SENT_ACKED")
+    (c) =>
+      Boolean(
+        c.is_done ||
+          c.sent_at ||
+          ["SENT_ACKED", "CLOSED", "DONE", "PASSED", "CLOSED_REJECTED"].includes(
+            String(c.status || "").toUpperCase()
+          )
+      )
+  ).length;
+  const computedHot = deckCards.filter(
+    (c) =>
+      resolveCardWorkflowType(c) === "EMAIL_REPLY" ||
+      String(c.status || "").toUpperCase().includes("HOT")
   ).length;
 
-  const awaitingYouNext =
-    typeof funnel?.awaiting_you_next === "number" ? funnel.awaiting_you_next : computedNext;
-  const awaitingReplyWait =
-    typeof funnel?.awaiting_reply_wait === "number" ? funnel.awaiting_reply_wait : computedWait;
+  const awaitingYouNext = hasCanonicalCards
+    ? computedNext
+    : typeof funnel?.awaiting_you_next === "number"
+      ? funnel.awaiting_you_next
+      : computedNext;
+  const awaitingReplyWait = hasCanonicalCards
+    ? computedWait
+    : typeof funnel?.awaiting_reply_wait === "number"
+      ? funnel.awaiting_reply_wait
+      : computedWait;
   const followUpsSent =
     typeof funnel?.follow_ups_sent === "number"
       ? funnel.follow_ups_sent
       : Number(funnel?.summary?.followups_sent ?? 0) || 0;
-  const closedDone =
-    typeof funnel?.closed_done === "number" ? funnel.closed_done : computedDone;
-  const hotReplies =
-    typeof funnel?.hot_replies === "number"
+  const closedDone = hasCanonicalCards
+    ? computedDone
+    : typeof funnel?.closed_done === "number"
+      ? funnel.closed_done
+      : computedDone;
+  const hotReplies = hasCanonicalCards
+    ? computedHot
+    : typeof funnel?.hot_replies === "number"
       ? funnel.hot_replies
       : Number(funnel?.summary?.replies_hot ?? 0) || 0;
   const filteredHeld =

@@ -379,6 +379,30 @@ export interface GitOpsAuditReport {
   repos: GitOpsRepoEntry[];
 }
 
+export type LaunchPlatform = "hn" | "linkedin" | "reddit";
+
+export interface LaunchDeskItem {
+  id: string;
+  platform: LaunchPlatform | string;
+  repo: string;
+  submit_url: string;
+  title: string;
+  url: string;
+  copy_text: string;
+  status: "open" | "done" | string;
+  turn_state?: "NEXT" | "DONE" | string;
+  done_at?: string | null;
+  prefill_requested_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface LaunchDeskEvent {
+  id: string;
+  action: "done" | "reopen" | "prefill";
+  created_at: string;
+  synced?: boolean;
+}
+
 export interface PocketSnapshot {
   schema_version: string;
   generated_at: string;
@@ -401,6 +425,7 @@ export interface PocketSnapshot {
   studio_field_ops?: StudioFieldOpsTarget[];
   auto_sales?: AutoSalesVehicle[];
   git_ops_audit?: GitOpsAuditReport;
+  launch_desk?: LaunchDeskItem[];
 }
 
 export interface DecisionRecord {

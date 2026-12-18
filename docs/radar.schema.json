@@ -63,7 +63,11 @@
       "type": "array",
       "items": { "$ref": "#/$defs/AutoSalesVehicle" }
     },
-    "git_ops_audit": { "$ref": "#/$defs/GitOpsAuditReport" }
+    "git_ops_audit": { "$ref": "#/$defs/GitOpsAuditReport" },
+    "launch_desk": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/LaunchDeskItem" }
+    }
   },
   "$defs": {
     "FactoryTile": {
@@ -258,6 +262,24 @@
           }
         },
         "repos": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "LaunchDeskItem": {
+      "type": "object",
+      "required": ["id", "platform", "repo", "submit_url", "title", "url", "copy_text", "status"],
+      "properties": {
+        "id": { "type": "string" },
+        "platform": { "type": "string", "enum": ["hn", "linkedin", "reddit"] },
+        "repo": { "type": "string" },
+        "submit_url": { "type": "string", "format": "uri" },
+        "title": { "type": "string" },
+        "url": { "type": "string", "format": "uri" },
+        "copy_text": { "type": "string" },
+        "status": { "type": "string", "enum": ["open", "done"] },
+        "turn_state": { "type": "string", "enum": ["NEXT", "DONE"] },
+        "done_at": { "type": ["string", "null"] },
+        "prefill_requested_at": { "type": ["string", "null"] },
+        "updated_at": { "type": ["string", "null"] }
       }
     },
     "RemoteTrigger": {

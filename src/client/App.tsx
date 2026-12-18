@@ -26,6 +26,14 @@ import {
   resolveExecTelemetryBoard,
   sortPocketRadarDeck,
 } from "../shared/contractOpsFunnel";
+import {
+  applyLaunchDeskDone,
+  applyLaunchDeskPrefill,
+  countOpenLaunchItems,
+  formatPlatformLabel,
+  isLaunchItemDone,
+  mergeLaunchDeskEvents,
+} from "../shared/launchDesk";
 import { resolveQueueChoices } from "../shared/outbox";
 import {
   buildAppleMapsUrl,
@@ -46,6 +54,7 @@ import {
 import type {
   AutoSalesVehicle,
   FactoryTile,
+  LaunchDeskItem,
   OutboxQueueItem,
   PasteCard,
   PocketRadarState,
@@ -240,6 +249,10 @@ export function App() {
   const [dragOverSlug, setDragOverSlug] = useState<string | null>(null);
 
   const [studioSubApp, setStudioSubApp] = useState<"grid" | "field-ops">("grid");
+  const [webFleetSubApp, setWebFleetSubApp] = useState<"grid" | "launch-desk">("grid");
+  const [launchDoneOpen, setLaunchDoneOpen] = useState<boolean>(false);
+  const [launchCopiedId, setLaunchCopiedId] = useState<string | null>(null);
+  const [launchPrefillId, setLaunchPrefillId] = useState<string | null>(null);
   const [autoSalesVehicleSlug, setAutoSalesVehicleSlug] = useState<string | null>(null);
   const [appFoundrySubApp, setAppFoundrySubApp] = useState<
     "grid" | "git-ops" | "pocket-radar" | "fleet-studio"
@@ -709,6 +722,7 @@ export function App() {
   const handleOpenFactory = async (slug: string) => {
     setFocusedSlug(slug);
     setStudioSubApp("grid");
+    setWebFleetSubApp("grid");
     setAutoSalesVehicleSlug(null);
     setExpandedNewsId(null);
     const optimisticNow = new Date().toISOString();
@@ -781,6 +795,86 @@ export function App() {
       window.setTimeout(() => setStatusBanner(""), 2600);
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleCopyLaunchText = async (item: LaunchDeskItem) => {
+    try {
+      await navigator.clipboard.writeText(item.copy_text);
+      setLaunchCopiedId(item.id);
+      window.setTimeout(() => {
+        setLaunchCopiedId((cur) => (cur === item.id ? null : cur));
+      }, 2000);
+    } catch {
+      setStatusBanner("Clipboard copy unavailable — select text to copy.");
+      window.setTimeout(() => setStatusBanner(""), 2400);
+    }
+  };
+
+  const handleLaunchDeskDone = async (item: LaunchDeskItem, done: boolean) => {
+    const nowIso = new Date().toISOString();
+    setState((prev) => {
+      if (!prev) return prev;
+      const existing = prev.snapshot.launch_desk ?? [];
+      const updated = done
+        ? applyLaunchDeskDone(existing, item.id, nowIso)
+        : mergeLaunchDeskEvents(existing, [{ id: item.id, action: "reopen", created_at: nowIso }]);
+      return {
+        ...prev,
+        snapshot: {
+          ...prev.snapshot,
+          launch_desk: updated,
+        },
+      };
+    });
+    try {
+      const res = await fetch("/api/launch-desk/done", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ id: item.id, done, created_at: nowIso }),
+      });
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { state?: PocketRadarState };
+        if (data.state) setState(data.state);
+      }
+    } catch {
+      setStatusBanner("Queued locally — will sync when online.");
+      window.setTimeout(() => setStatusBanner(""), 2400);
+    }
+  };
+
+  const handleLaunchDeskPrefill = async (item: LaunchDeskItem) => {
+    const nowIso = new Date().toISOString();
+    setLaunchPrefillId(item.id);
+    setState((prev) => {
+      if (!prev) return prev;
+      const existing = prev.snapshot.launch_desk ?? [];
+      return {
+        ...prev,
+        snapshot: {
+          ...prev.snapshot,
+          launch_desk: applyLaunchDeskPrefill(existing, item.id, nowIso),
+        },
+      };
+    });
+    try {
+      const res = await fetch("/api/launch-desk/prefill", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ id: item.id, created_at: nowIso }),
+      });
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { state?: PocketRadarState };
+        if (data.state) setState(data.state);
+        setStatusBanner("Pre-Fill queued for Mac (human gate enforced).");
+      }
+    } catch {
+      setStatusBanner("Pre-Fill request failed — retry when online.");
+    } finally {
+      window.setTimeout(() => setLaunchPrefillId((cur) => (cur === item.id ? null : cur)), 2000);
+      window.setTimeout(() => setStatusBanner(""), 2600);
     }
   };
 
@@ -1357,6 +1451,7 @@ export function App() {
                     }
                   >
                     {selectedFactory.slug === "studio" ||
+                    selectedFactory.slug === "web-fleet" ||
                     selectedFactory.slug === "auto-sales" ||
                     selectedFactory.slug === "app-foundry" ||
                     (selectedFactory.slug === "contract-ops" && Boolean(coTierSlug)) ? (
@@ -1365,12 +1460,49 @@ export function App() {
                         data-testid={
                           selectedFactory.slug === "studio"
                             ? "studio-topbar"
+                            : selectedFactory.slug === "web-fleet"
+                            ? "web-fleet-topbar"
                             : selectedFactory.slug === "app-foundry"
                             ? "app-foundry-topbar"
                             : "auto-sales-topbar"
                         }
                       >
-                        {selectedFactory.slug === "app-foundry" ? (
+                        {selectedFactory.slug === "web-fleet" ? (
+                          <>
+                            <button
+                              type="button"
+                              className="compact-back-btn"
+                              aria-label={webFleetSubApp === "grid" ? "Back to Home" : "Back to Web Fleet"}
+                              data-testid="web-fleet-back-btn"
+                              onClick={() => {
+                                if (webFleetSubApp !== "grid") {
+                                  setWebFleetSubApp("grid");
+                                } else {
+                                  setFocusedSlug(null);
+                                }
+                              }}
+                            >
+                              «
+                            </button>
+                            <h2 className="studio-topbar-title">
+                              <span aria-hidden="true">
+                                {webFleetSubApp === "launch-desk" ? "🚀" : selBadge}
+                              </span>
+                              <span>
+                                {webFleetSubApp === "launch-desk"
+                                  ? "Web Fleet / Launch Desk"
+                                  : formatFactoryTitle(selectedFactory.slug)}
+                              </span>
+                            </h2>
+                            <span
+                              className={`freshness-pill ${freshness.stale ? "is-stale" : ""}`}
+                              style={{ marginLeft: "auto", fontSize: 11 }}
+                              data-testid="web-fleet-synced-pill"
+                            >
+                              Synced {freshness.label}
+                            </span>
+                          </>
+                        ) : selectedFactory.slug === "app-foundry" ? (
                           <>
                             <button
                               type="button"
@@ -2076,7 +2208,13 @@ export function App() {
                           String(c.status || "").toUpperCase().includes("FOLLOW")
                         );
                         const doneCards = scopedSentDone.filter((c) =>
-                          Boolean(c.is_done || c.sent_at || String(c.status || "").toUpperCase() === "SENT_ACKED")
+                          Boolean(
+                            c.is_done ||
+                              c.sent_at ||
+                              ["SENT_ACKED", "CLOSED", "DONE", "PASSED", "CLOSED_REJECTED"].includes(
+                                String(c.status || "").toUpperCase()
+                              )
+                          )
                         );
                         const hotCards = scopedActiveCards.filter((c) => {
                           const wf = resolveCardWorkflowType(c);
@@ -2197,7 +2335,7 @@ export function App() {
                                   <span className="co-glance-title">Contract Ops · At a Glance</span>
                                   <span className="co-glance-right">
                                     <span className="co-glance-summary-badge" data-testid="co-hub-glance-badge">
-                                      {execBoard.awaitingYouNext} NEXT · {execBoard.dailyCapUsed}/{execBoard.dailyCapLimit} Sent
+                                      {execBoard.awaitingYouNext} NEXT · {execBoard.dailyCapUsed}/{execBoard.dailyCapLimit}
                                     </span>
                                     <span className="co-glance-chevron" aria-hidden="true">
                                       {coHubGlanceOpen ? "▾" : "▸"}
@@ -2855,6 +2993,10 @@ export function App() {
                                         String(t.comp_tier || "") === coTierSlug)
                                   );
 
+                                  const latestSummary = String(latestTierTrigger?.result_summary || "").trim();
+                                  const isErrorReceipt =
+                                    latestTierTrigger?.status === "failed" ||
+                                    /^Error:/i.test(latestSummary);
                                   let receiptText = "";
                                   let receiptState: "running" | "done" | "failed" | "" = "";
                                   if (scanTrigger || isScanBusy) {
@@ -2863,16 +3005,16 @@ export function App() {
                                   } else if (emailTrigger || isEmailBusy) {
                                     receiptState = "running";
                                     receiptText = "Checking Inbox…";
+                                  } else if (isErrorReceipt) {
+                                    receiptState = "failed";
+                                    receiptText = latestSummary
+                                      ? `✕ ${latestSummary}`
+                                      : "✕ Scan failed — tap to retry";
                                   } else if (latestTierTrigger?.status === "completed") {
                                     receiptState = "done";
-                                    receiptText = latestTierTrigger.result_summary
-                                      ? `✓ ${latestTierTrigger.result_summary}`
+                                    receiptText = latestSummary
+                                      ? `✓ ${latestSummary}`
                                       : `✓ Scan complete · 0 new leads in ${tierMeta?.range || coTierSlug}`;
-                                  } else if (latestTierTrigger?.status === "failed") {
-                                    receiptState = "failed";
-                                    receiptText = latestTierTrigger.result_summary
-                                      ? `⚠ ${latestTierTrigger.result_summary}`
-                                      : "⚠ Scan failed — tap to retry";
                                   }
 
                                   const isTierGlanceOpen = coTierGlanceOpen[coTierSlug] ?? false;
@@ -3296,6 +3438,182 @@ export function App() {
                       })()}
                             </div>
                           )}
+                        </div>
+                      );
+                    })()}
+
+                    {selectedFactory.slug === "web-fleet" && (() => {
+                      const launchItems: LaunchDeskItem[] = state?.snapshot.launch_desk ?? [];
+                      const openItems = launchItems.filter((item) => !isLaunchItemDone(item));
+                      const doneItems = launchItems.filter((item) => isLaunchItemDone(item));
+                      const openCount = countOpenLaunchItems(launchItems);
+
+                      if (webFleetSubApp === "launch-desk") {
+                        return (
+                          <div className="launch-desk" data-testid="web-fleet-launch-desk">
+                            <div className="field-ops-summary-line" data-testid="launch-desk-summary">
+                              Social Launches · {openCount} open of {launchItems.length}
+                            </div>
+
+                            {openItems.length === 0 ? (
+                              <div className="item-box muted" data-testid="launch-desk-empty">
+                                All launch cards are complete. Check the DONE drawer below to review or reopen.
+                              </div>
+                            ) : (
+                              <div className="launch-desk-list">
+                                {openItems.map((item) => {
+                                  const isCopied = launchCopiedId === item.id;
+                                  const isPrefilling = launchPrefillId === item.id;
+                                  const platformLabel = formatPlatformLabel(item.platform);
+                                  return (
+                                    <article
+                                      key={item.id}
+                                      className="launch-card"
+                                      data-testid={`launch-card-${item.id}`}
+                                    >
+                                      <div className="launch-card-badges">
+                                        <span className={`launch-platform-badge is-${String(item.platform).toLowerCase()}`}>
+                                          {platformLabel}
+                                        </span>
+                                        <span className="launch-repo-badge">{item.repo}</span>
+                                        <span className="launch-turn-badge">NEXT</span>
+                                      </div>
+
+                                      <h3 className="launch-card-title">{item.title}</h3>
+                                      <a
+                                        className="launch-target-url"
+                                        href={item.url}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                      >
+                                        {item.url}
+                                      </a>
+
+                                      <div className="launch-copy-box" aria-label={`Copy text for ${item.title}`}>
+                                        {item.copy_text}
+                                      </div>
+
+                                      <div className="launch-card-actions">
+                                        <button
+                                          type="button"
+                                          className={`primary-btn launch-action-btn ${isCopied ? "is-copied" : ""}`}
+                                          data-testid={`launch-copy-${item.id}`}
+                                          onClick={() => void handleCopyLaunchText(item)}
+                                        >
+                                          {isCopied ? "Copied ✓" : "Copy Text"}
+                                        </button>
+                                        <a
+                                          className="pill-btn launch-action-btn launch-open-link"
+                                          data-testid={`launch-open-${item.id}`}
+                                          href={item.submit_url}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                        >
+                                          Open Site ↗
+                                        </a>
+                                        <button
+                                          type="button"
+                                          className="pill-btn launch-action-btn"
+                                          data-testid={`launch-prefill-${item.id}`}
+                                          disabled={isPrefilling}
+                                          onClick={() => void handleLaunchDeskPrefill(item)}
+                                        >
+                                          {isPrefilling ? "Queued…" : "Pre-Fill on Mac"}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="ghost-btn launch-action-btn launch-done-btn"
+                                          data-testid={`launch-done-${item.id}`}
+                                          onClick={() => void handleLaunchDeskDone(item, true)}
+                                        >
+                                          Mark Done
+                                        </button>
+                                      </div>
+                                    </article>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            <div className="launch-done-drawer" data-testid="launch-done-drawer">
+                              <button
+                                type="button"
+                                className="launch-done-toggle"
+                                aria-expanded={launchDoneOpen}
+                                onClick={() => setLaunchDoneOpen((open) => !open)}
+                              >
+                                <span>DONE ({doneItems.length})</span>
+                                <span aria-hidden="true">{launchDoneOpen ? "▾" : "▸"}</span>
+                              </button>
+                              {launchDoneOpen && (
+                                <div className="launch-done-list">
+                                  {doneItems.length === 0 ? (
+                                    <div className="muted" style={{ fontSize: 12, padding: "8px 4px" }}>
+                                      No completed launches yet.
+                                    </div>
+                                  ) : (
+                                    doneItems.map((item) => (
+                                      <div
+                                        key={item.id}
+                                        className="launch-done-row"
+                                        data-testid={`launch-done-row-${item.id}`}
+                                      >
+                                        <div className="launch-done-meta">
+                                          <span className={`launch-platform-badge is-${String(item.platform).toLowerCase()}`}>
+                                            {formatPlatformLabel(item.platform)}
+                                          </span>
+                                          <span className="launch-done-title">{item.title}</span>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          className="ghost-btn"
+                                          style={{ fontSize: 11, padding: "4px 8px" }}
+                                          onClick={() => void handleLaunchDeskDone(item, false)}
+                                        >
+                                          Reopen
+                                        </button>
+                                      </div>
+                                    ))
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div className="studio-subapp-section" data-testid="web-fleet-subapp-grid">
+                          <div className="studio-subapp-grid">
+                            <button
+                              type="button"
+                              className="iphone-tile studio-subapp-tile"
+                              data-testid="web-fleet-tile-launch-desk"
+                              onClick={() => setWebFleetSubApp("launch-desk")}
+                            >
+                              <div className="iphone-app-icon">
+                                <span className="iphone-emoji" aria-hidden="true">🚀</span>
+                                {openCount > 0 && (
+                                  <span className="ios-badge" aria-label={`${openCount} open launches`}>
+                                    {openCount}
+                                  </span>
+                                )}
+                              </div>
+                              <span className="iphone-tile-name">Launch Desk</span>
+                              <span className="muted launch-tile-sub" data-testid="launch-tile-count">
+                                {openCount} open of {launchItems.length}
+                              </span>
+                            </button>
+                          </div>
+
+                          <div className="studio-bridge-row">
+                            <span
+                              className={`freshness-pill ${freshness.stale ? "is-stale" : ""}`}
+                              data-testid="web-fleet-mac-bridge"
+                            >
+                              Mac bridge: {freshness.label}
+                            </span>
+                          </div>
                         </div>
                       );
                     })()}
@@ -3823,7 +4141,7 @@ export function App() {
                       );
                     })()}
 
-                    {pendingQueue.length > 0 && selectedFactory.slug !== "studio" && selectedFactory.slug !== "auto-sales" && (
+                    {pendingQueue.length > 0 && selectedFactory.slug !== "studio" && selectedFactory.slug !== "auto-sales" && selectedFactory.slug !== "web-fleet" && (
                       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                         <div className="section-label" style={{ margin: 0 }}>
                           Approval &amp; Action Pill Queue ({pendingQueue.length} pending)
@@ -3900,7 +4218,8 @@ export function App() {
 
                     {selectedFactory.slug !== "contract-ops" &&
                       selectedFactory.slug !== "studio" &&
-                      selectedFactory.slug !== "auto-sales" && (() => {
+                      selectedFactory.slug !== "auto-sales" &&
+                      selectedFactory.slug !== "web-fleet" && (() => {
                       const isDismissed = (id: string) => {
                         const c = (tombstonedIds[id] || decisions[id]?.choice || "").toLowerCase();
                         return c === "done" || c === "snooze 3d" || c === "skip";
@@ -3955,7 +4274,7 @@ export function App() {
                       );
                     })()}
 
-                    {selectedFactory.slug !== "contract-ops" && selectedFactory.slug !== "studio" && selectedFactory.slug !== "auto-sales" && selectedFactory.slug !== "app-foundry" && (
+                    {selectedFactory.slug !== "contract-ops" && selectedFactory.slug !== "studio" && selectedFactory.slug !== "auto-sales" && selectedFactory.slug !== "app-foundry" && selectedFactory.slug !== "web-fleet" && (
                       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                         <div className="section-label" style={{ margin: 0 }}>
                           Factory News Feed ({selectedFactory.news.length} stories · tap to drill down)

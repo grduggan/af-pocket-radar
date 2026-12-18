@@ -78,10 +78,10 @@ describe("Remote Triggers Validation & Outbox Queue", () => {
     expect(findActiveTrigger(store.list(), "run_rounds")).toBeUndefined();
   });
 
-  it("supports terminal failed trigger status and STALE_TRIGGER_MS 90s guard", async () => {
+  it("supports terminal failed trigger status and STALE_TRIGGER_MS 150s guard", async () => {
     const { VALID_TRIGGER_STATUSES, STALE_TRIGGER_MS } = await import("../shared/triggers");
     expect(VALID_TRIGGER_STATUSES).toContain("failed");
-    expect(STALE_TRIGGER_MS).toBe(90_000);
+    expect(STALE_TRIGGER_MS).toBe(150_000);
     expect(isTriggerActive({ status: "failed" })).toBe(false);
     expect(isTriggerActive({ status: "completed" })).toBe(false);
     expect(isTriggerActive({ status: "running" })).toBe(true);

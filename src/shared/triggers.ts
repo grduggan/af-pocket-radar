@@ -24,7 +24,7 @@ export const VALID_TRIGGER_STATUSES: readonly TriggerStatus[] = [
   "failed",
 ];
 
-export const STALE_TRIGGER_MS = 90_000;
+export const STALE_TRIGGER_MS = 150_000;
 
 export interface QuickReconAction {
   command: Exclude<TriggerCommand, "run_factory_round" | "audit_factory">;

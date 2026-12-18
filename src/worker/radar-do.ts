@@ -1,11 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
 import { defaultEmptySnapshot } from "../shared/defaults";
+import { mergeLaunchDeskEvents } from "../shared/launchDesk";
 import { mergeFieldNotesIntoTargets, validateFieldNoteSubmission } from "../shared/studioFieldOps";
 import { STALE_TRIGGER_MS, VALID_TRIGGER_STATUSES, validateTriggerInput } from "../shared/triggers";
 import type {
   CompletedEntry,
   DealReplyOutboxEvent,
   DecisionRecord,
+  LaunchDeskEvent,
   OutboxQueueItem,
   PocketRadarState,
   PocketSnapshot,
@@ -132,6 +134,13 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         target_slug TEXT NOT NULL,
         status TEXT NOT NULL,
         note TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        synced INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS launch_desk_events (
+        event_id TEXT PRIMARY KEY,
+        card_id TEXT NOT NULL,
+        action TEXT NOT NULL,
         created_at TEXT NOT NULL,
         synced INTEGER NOT NULL DEFAULT 0
       );
@@ -410,6 +419,11 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       snapshot.studio_field_ops = mergeFieldNotesIntoTargets(snapshot.studio_field_ops, fieldNotes);
     }
 
+    if (Array.isArray(snapshot.launch_desk)) {
+      const launchEvents = this.loadLaunchDeskEvents();
+      snapshot.launch_desk = mergeLaunchDeskEvents(snapshot.launch_desk, launchEvents);
+    }
+
     return {
       snapshot,
       decisions,
@@ -456,6 +470,28 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       };
     }
     return out;
+  }
+
+  private loadLaunchDeskEvents(onlyUnsynced = false): LaunchDeskEvent[] {
+    const query = onlyUnsynced
+      ? "SELECT card_id, action, created_at, synced FROM launch_desk_events WHERE synced = 0 ORDER BY created_at ASC"
+      : "SELECT card_id, action, created_at, synced FROM launch_desk_events ORDER BY created_at ASC LIMIT 500";
+    const rows = this.sql
+      .exec<{
+        card_id: string;
+        action: string;
+        created_at: string;
+        synced: number;
+      }>(query)
+      .toArray();
+    return rows
+      .filter((r) => r.action === "done" || r.action === "reopen" || r.action === "prefill")
+      .map((r) => ({
+        id: r.card_id,
+        action: r.action as LaunchDeskEvent["action"],
+        created_at: r.created_at,
+        synced: Boolean(r.synced),
+      }));
   }
 
   private loadFieldNotes(onlyUnsynced = false): StudioFieldNote[] {
@@ -1379,6 +1415,59 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       return jsonResponse({ ok: true, note: savedNote, state: this.loadState() }, 201);
     }
 
+    if (method === "POST" && path === "/launch-desk/done") {
+      const body = await readJsonBody<{ id?: string; done?: boolean; created_at?: string }>(request);
+      if (!body) return jsonResponse({ ok: false, error: "Invalid JSON payload" }, 400);
+      const cardId = String(body.id ?? "").trim();
+      if (!cardId) return jsonResponse({ ok: false, error: "id is required" }, 400);
+      const isDone = body.done !== false;
+      const action: LaunchDeskEvent["action"] = isDone ? "done" : "reopen";
+      const createdAt = String(body.created_at ?? "").trim() || new Date().toISOString();
+      const eventId = crypto.randomUUID();
+      this.sql.exec(
+        `INSERT INTO launch_desk_events (event_id, card_id, action, created_at, synced)
+         VALUES (?, ?, ?, ?, 0)`,
+        eventId,
+        cardId,
+        action,
+        createdAt
+      );
+      return jsonResponse({
+        ok: true,
+        event_id: eventId,
+        id: cardId,
+        action,
+        status: isDone ? "done" : "open",
+        turn_state: isDone ? "DONE" : "NEXT",
+        state: this.loadState(),
+      });
+    }
+
+    if (method === "POST" && path === "/launch-desk/prefill") {
+      const body = await readJsonBody<{ id?: string; created_at?: string }>(request);
+      if (!body) return jsonResponse({ ok: false, error: "Invalid JSON payload" }, 400);
+      const cardId = String(body.id ?? "").trim();
+      if (!cardId) return jsonResponse({ ok: false, error: "id is required" }, 400);
+      const createdAt = String(body.created_at ?? "").trim() || new Date().toISOString();
+      const eventId = crypto.randomUUID();
+      this.sql.exec(
+        `INSERT INTO launch_desk_events (event_id, card_id, action, created_at, synced)
+         VALUES (?, ?, 'prefill', ?, 0)`,
+        eventId,
+        cardId,
+        createdAt
+      );
+      return jsonResponse({
+        ok: true,
+        event_id: eventId,
+        id: cardId,
+        action: "prefill",
+        human_hard_gate: true,
+        auto_submit: false,
+        state: this.loadState(),
+      });
+    }
+
     if (method === "GET" && path === "/sync/outbox") {
       const state = this.loadState();
       const pendingDecisions = Object.values(state.decisions).filter((d) => !d.synced);
@@ -1406,6 +1495,7 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       const pendingTriggers = this.loadTriggers("queued");
       const pendingPrompts = this.loadQueuedPrompts("queued");
       const pendingStudioNotes = this.loadFieldNotes(true);
+      const pendingLaunchDeskEvents = this.loadLaunchDeskEvents(true);
       const pendingDealReplies = Object.values(this.loadDealReplyEvents()).filter(
         (ev) => ev.status === "queued"
       );
@@ -1418,6 +1508,7 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         this.sql.exec("UPDATE remote_triggers SET status = 'running' WHERE status = 'queued'");
         this.sql.exec("UPDATE queued_prompts SET status = 'staged' WHERE status = 'queued'");
         this.sql.exec("UPDATE field_notes SET synced = 1 WHERE synced = 0");
+        this.sql.exec("UPDATE launch_desk_events SET synced = 1 WHERE synced = 0");
       }
       return jsonResponse({
         ok: true,
@@ -1429,6 +1520,7 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         pending_triggers: pendingTriggers,
         pending_prompts: pendingPrompts,
         pending_studio_notes: pendingStudioNotes,
+        pending_launch_desk_events: pendingLaunchDeskEvents,
         pending_deal_replies: pendingDealReplies,
         open_reminders: state.reminders.filter((r) => r.status === "open"),
       });
