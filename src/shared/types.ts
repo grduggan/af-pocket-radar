@@ -31,6 +31,7 @@ export interface CardHistoryEntry {
   subject?: string;
   detail?: string;
   summary: string;
+  attachments?: string[];
 }
 
 export interface PasteCard {
@@ -69,6 +70,10 @@ export interface PasteCard {
   story_summary?: string;
   pilot_note?: string;
   staged_reply?: string;
+  resume_sent_on_thread?: boolean;
+  resume_sent_at?: string | null;
+  will_attach_resume?: boolean;
+  attachment_verified?: boolean;
 }
 
 export interface DealReplyOutboxEvent {
@@ -77,6 +82,7 @@ export interface DealReplyOutboxEvent {
   card_id: string;
   imap_ref: string;
   edited_body: string;
+  attach_resume?: boolean;
   status: "queued" | "sent" | "failed";
   created_at: string;
   sent_at?: string;
@@ -279,6 +285,7 @@ export interface AutoSalesChannel {
   handle?: string;
   email?: string;
   url?: string;
+  last_checked_at?: string | null;
   note?: string;
 }
 

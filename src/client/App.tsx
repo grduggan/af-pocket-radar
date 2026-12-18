@@ -17,7 +17,6 @@ import {
 import { campusTheme } from "../shared/factoryPalette";
 import {
   computeContractOpsStatusStrip,
-  formatHistoryChannelLabel,
   type FunnelPillId,
   getFunnelPillExplanation,
   getFunnelStageCount,
@@ -56,6 +55,7 @@ import type {
   PasteCard,
   PocketRadarState,
   RemoteTrigger,
+  CardHistoryEntry,
   StudioFieldNote,
   StudioFieldOpsTarget,
   TriggerCommand,
@@ -178,8 +178,8 @@ export function App() {
   const [expandedDoneCardId, setExpandedDoneCardId] = useState<string | null>(null);
   const [expandedReplyIds, setExpandedReplyIds] = useState<Record<string, boolean>>({});
   const [expandedHistoryIds, setExpandedHistoryIds] = useState<Record<string, boolean>>({});
-  const [expandedHistoryEntryKeys, setExpandedHistoryEntryKeys] = useState<Record<string, boolean>>({});
   const [editedReplies, setEditedReplies] = useState<Record<string, string>>({});
+  const [attachResumeOverrides, setAttachResumeOverrides] = useState<Record<string, boolean>>({});
   const [sendingCardIds, setSendingCardIds] = useState<Record<string, boolean>>({});
   const [timedOutSendIds, setTimedOutSendIds] = useState<Record<string, boolean>>({});
   const [dismissedErrorActionIds, setDismissedErrorActionIds] = useState<Record<string, boolean>>({});
@@ -202,6 +202,7 @@ export function App() {
   const [studioSubApp, setStudioSubApp] = useState<"grid" | "field-ops">("grid");
   const [autoSalesVehicleSlug, setAutoSalesVehicleSlug] = useState<string | null>(null);
   const [autoSalesSpecsOpen, setAutoSalesSpecsOpen] = useState<boolean>(true);
+  const [openAutoSnippetIds, setOpenAutoSnippetIds] = useState<Record<string, boolean>>({});
   const [fieldOpsFilter, setFieldOpsFilter] = useState<"all" | CanonicalFieldOpsStatus>("all");
   const [expandedShopSlug, setExpandedShopSlug] = useState<string | null>(null);
   const [fieldNoteDrafts, setFieldNoteDrafts] = useState<Record<string, string>>({});
@@ -481,38 +482,12 @@ export function App() {
     }
   };
 
-  const handleDismissCard = async (
-    card: PasteCard,
-    choice: "Mark Replied" | "Follow Up 3d" | "Pass" | "Done" | "Snooze 3d" | "Mark Sent / Done"
-  ) => {
-    setTombstonedIds((prev) => {
-      const next = { ...prev, [card.id]: choice };
-      saveTombstones(next);
-      return next;
-    });
-    const banner =
-      choice === "Follow Up 3d" || choice === "Snooze 3d"
-        ? "Hidden for 3 days — will resurface if no reply"
-        : choice === "Pass"
-          ? "Lead closed (Pass)"
-          : choice === "Mark Replied"
-            ? "Marked Replied — archived"
-            : "Marked Done";
-    setStatusBanner(banner);
-    window.setTimeout(() => setStatusBanner(""), 2800);
-    await handleQueueAction(
-      "contract-ops",
-      {
-        id: card.id,
-        factory: "contract-ops",
-        target: card.title || card.company,
-        channel: card.channel || "deal_reply",
-        apply_url: card.portal_url || card.url,
-        clipboard_text: editedReplies[card.id] ?? card.guided_reply ?? card.paste_pitch,
-        status: card.status,
-      },
-      choice
-    );
+  const shouldAttachResumeForCard = (card: PasteCard): boolean => {
+    if (Object.prototype.hasOwnProperty.call(attachResumeOverrides, card.id)) {
+      return Boolean(attachResumeOverrides[card.id]);
+    }
+    if (card.resume_sent_on_thread) return false;
+    return Boolean(card.will_attach_resume && card.attachment_verified !== false);
   };
 
   const handleSendDealReply = async (card: PasteCard) => {
@@ -523,6 +498,7 @@ export function App() {
       window.setTimeout(() => setStatusBanner(""), 2400);
       return;
     }
+    const attachResume = shouldAttachResumeForCard(card);
     const priorActionId = state?.deal_reply_events?.[card.id]?.action_id;
     if (priorActionId) {
       setDismissedErrorActionIds((prev) => ({ ...prev, [priorActionId]: true }));
@@ -549,6 +525,7 @@ export function App() {
           card_id: card.id,
           imap_ref: imapRef,
           edited_body: editedBody,
+          attach_resume: attachResume,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {
@@ -1785,7 +1762,6 @@ export function App() {
                                   const replyText = editedReplies[card.id] ?? baseReply;
                                   const isCardExpanded = resolvedExpandedDealId === card.id;
                                   const isComposerOpen = Boolean(expandedReplyIds[card.id]);
-                                  const isCopied = copiedCardId === card.id;
                                   const entityName = cleanDisplayText(card.company || card.title);
                                   const roleName = cleanDisplayText(card.role);
                                   const dealValue = cleanDisplayText(card.deal_value ?? "");
@@ -1837,7 +1813,7 @@ export function App() {
                                       }`;
 
                                   const renderCardHistoryAccordion = (targetCard: PasteCard, cpName: string) => {
-                                    const rawEntries = Array.isArray(targetCard.history) && targetCard.history.length > 0
+                                    const rawEntries: CardHistoryEntry[] = Array.isArray(targetCard.history) && targetCard.history.length > 0
                                       ? targetCard.history
                                       : Array.isArray(targetCard.thread_history)
                                       ? targetCard.thread_history.map((t) => ({
@@ -1880,54 +1856,45 @@ export function App() {
                                               </div>
                                             ) : (
                                               entries.map((entry, idx) => {
-                                                const entryKey = `${targetCard.id}:${idx}`;
-                                                const isEntryOpen = Boolean(expandedHistoryEntryKeys[entryKey]);
                                                 const normDir = normalizeHistoryDirection(entry.direction);
-                                                const chLabel = formatHistoryChannelLabel(entry.channel);
                                                 const counterparty = cleanDisplayText(entry.counterparty || cpName);
-                                                const subject = cleanDisplayText(entry.subject || entry.summary);
-                                                const detail = cleanDisplayText(entry.detail || entry.summary);
+                                                const subject = cleanDisplayText(entry.subject || "");
+                                                const detail = cleanDisplayText(entry.detail || entry.summary || "");
+                                                const atts = Array.isArray(entry.attachments) ? entry.attachments : [];
                                                 return (
-                                                  <div key={idx} className="co-history-item">
-                                                    <button
-                                                      type="button"
-                                                      className="co-history-row"
-                                                      aria-expanded={isEntryOpen}
-                                                      data-testid={`history-row-${targetCard.id}-${idx}`}
-                                                      onClick={() =>
-                                                        setExpandedHistoryEntryKeys((prev) => ({
-                                                          ...prev,
-                                                          [entryKey]: !prev[entryKey],
-                                                        }))
-                                                      }
-                                                    >
-                                                      <div className="co-history-meta">
+                                                  <div
+                                                    key={idx}
+                                                    className="co-history-turn-card"
+                                                    data-testid={`history-turn-${targetCard.id}-${idx}`}
+                                                  >
+                                                    <div className="co-history-meta">
+                                                      <span
+                                                        className={`co-history-dir ${
+                                                          normDir === "INBOUND" ? "is-in" : "is-out"
+                                                        }`}
+                                                      >
+                                                        {normDir}
+                                                      </span>
+                                                      <span className="co-history-cp">{counterparty}</span>
+                                                      <span className="co-history-ts">{entry.timestamp}</span>
+                                                      {atts.length > 0 && (
                                                         <span
-                                                          className={`co-history-dir ${
-                                                            normDir === "INBOUND" ? "is-in" : "is-out"
-                                                          }`}
+                                                          className="co-history-att-pill"
+                                                          data-testid={`history-att-${targetCard.id}-${idx}`}
                                                         >
-                                                          {normDir}
+                                                          📎 {atts.join(", ")}
                                                         </span>
-                                                        <span className="co-history-ch">{chLabel}</span>
-                                                        <span className="co-history-cp">{counterparty}</span>
-                                                        <span className="co-history-ts">{entry.timestamp}</span>
-                                                        <span className="co-history-chev" aria-hidden="true">
-                                                          {isEntryOpen ? "▾" : "▸"}
-                                                        </span>
-                                                      </div>
-                                                    </button>
-                                                    {isEntryOpen && (
+                                                      )}
+                                                    </div>
+                                                    {subject && (
+                                                      <div className="co-history-subject">{subject}</div>
+                                                    )}
+                                                    {detail && (
                                                       <div
-                                                        className="co-history-drawer"
+                                                        className="co-history-detail"
                                                         data-testid={`history-detail-${targetCard.id}-${idx}`}
                                                       >
-                                                        {subject && (
-                                                          <div className="co-history-subject">{subject}</div>
-                                                        )}
-                                                        {detail && (
-                                                          <div className="co-history-detail">{detail}</div>
-                                                        )}
+                                                        {detail}
                                                       </div>
                                                     )}
                                                   </div>
@@ -1987,6 +1954,22 @@ export function App() {
                                             {roleName && (
                                               <span className="field-shop-city">{roleName}</span>
                                             )}
+                                            <span
+                                              className={`co-resume-badge ${
+                                                card.resume_sent_on_thread
+                                                  ? "is-on-file"
+                                                  : shouldAttachResumeForCard(card)
+                                                  ? "is-attached"
+                                                  : "is-none"
+                                              }`}
+                                              data-testid={`resume-badge-${card.id}`}
+                                            >
+                                              {card.resume_sent_on_thread
+                                                ? "✅ Resume On File"
+                                                : shouldAttachResumeForCard(card)
+                                                ? "📎 Greg_Duggan_Core_Resume.pdf (Attached)"
+                                                : "No Attachment"}
+                                            </span>
                                           </div>
                                         </div>
                                         <div className="field-shop-head-right">
@@ -2061,6 +2044,29 @@ export function App() {
                                                   }))
                                                 }
                                               />
+                                              {isEmailWorkflow && (
+                                                <div className="co-composer-attach-row">
+                                                  <button
+                                                    type="button"
+                                                    className={`co-attach-toggle ${
+                                                      shouldAttachResumeForCard(card) ? "is-attached" : "is-detached"
+                                                    }`}
+                                                    data-testid={`attach-toggle-${card.id}`}
+                                                    onClick={() =>
+                                                      setAttachResumeOverrides((prev) => ({
+                                                        ...prev,
+                                                        [card.id]: !shouldAttachResumeForCard(card),
+                                                      }))
+                                                    }
+                                                  >
+                                                    {shouldAttachResumeForCard(card)
+                                                      ? "📎 Greg_Duggan_Core_Resume.pdf (Attached) · Detach"
+                                                      : card.resume_sent_on_thread
+                                                      ? "✅ Resume On File · Attach Again"
+                                                      : "No Attachment · Attach Resume"}
+                                                  </button>
+                                                </div>
+                                              )}
                                               <div className="co-actions-row">
                                                 {isEmailWorkflow ? (
                                                   <button
@@ -2086,18 +2092,6 @@ export function App() {
                                                     }}
                                                   >
                                                     {portalCtaLabel}
-                                                  </button>
-                                                )}
-                                                {replyText && (
-                                                  <button
-                                                    type="button"
-                                                    className={`pill-btn${isCopied ? " is-copied" : ""}`}
-                                                    data-testid={`copy-reply-${card.id}`}
-                                                    onClick={() =>
-                                                      void handleCopyText(replyText, entityName, card.id)
-                                                    }
-                                                  >
-                                                    {isCopied ? "✓ Copied" : "Copy"}
                                                   </button>
                                                 )}
                                                 <button
@@ -2141,15 +2135,6 @@ export function App() {
                                                     >
                                                       Open Platform
                                                     </button>
-                                                    <button
-                                                      type="button"
-                                                      disabled={busyId === card.id}
-                                                      className="pill-btn"
-                                                      data-testid={`mark-done-${card.id}`}
-                                                      onClick={() => void handleDismissCard(card, "Done")}
-                                                    >
-                                                      Mark Done
-                                                    </button>
                                                   </>
                                                 ) : isEmailWorkflow ? (
                                                   <>
@@ -2182,38 +2167,6 @@ export function App() {
                                                         Send Email
                                                       </button>
                                                     )}
-                                                    <button
-                                                      type="button"
-                                                      className="pill-btn"
-                                                      aria-expanded={isComposerOpen}
-                                                      data-testid={`toggle-preview-${card.id}`}
-                                                      onClick={() => {
-                                                        if (outboxEv?.status === "failed" && outboxEv.action_id) {
-                                                          setDismissedErrorActionIds((prev) => ({
-                                                            ...prev,
-                                                            [outboxEv.action_id]: true,
-                                                          }));
-                                                        }
-                                                        setExpandedReplyIds((prev) => ({
-                                                          ...prev,
-                                                          [card.id]: true,
-                                                        }));
-                                                      }}
-                                                    >
-                                                      Edit / Preview
-                                                    </button>
-                                                    {replyText && (
-                                                      <button
-                                                        type="button"
-                                                        className={`pill-btn${isCopied ? " is-copied" : ""}`}
-                                                        data-testid={`copy-reply-${card.id}`}
-                                                        onClick={() =>
-                                                          void handleCopyText(replyText, entityName, card.id)
-                                                        }
-                                                      >
-                                                        {isCopied ? "✓ Copied" : "Copy"}
-                                                      </button>
-                                                    )}
                                                   </>
                                                 ) : (
                                                   <>
@@ -2232,57 +2185,10 @@ export function App() {
                                                     >
                                                       {portalCtaLabel}
                                                     </button>
-                                                    <button
-                                                      type="button"
-                                                      className="pill-btn"
-                                                      aria-expanded={isComposerOpen}
-                                                      data-testid={`toggle-preview-${card.id}`}
-                                                      onClick={() =>
-                                                        setExpandedReplyIds((prev) => ({
-                                                          ...prev,
-                                                          [card.id]: true,
-                                                        }))
-                                                      }
-                                                    >
-                                                      Edit / Preview
-                                                    </button>
                                                   </>
                                                 )}
                                               </div>
                                             </>
-                                          )}
-
-                                          {!isInfoSetup && (
-                                            <div className="co-lifecycle-row" data-testid={`lifecycle-row-${card.id}`}>
-                                              <button
-                                                type="button"
-                                                disabled={busyId === card.id}
-                                                className="pill-btn co-lifecycle-btn"
-                                                data-testid={`mark-replied-${card.id}`}
-                                                onClick={() => void handleDismissCard(card, "Mark Replied")}
-                                              >
-                                                Mark Replied
-                                              </button>
-                                              <button
-                                                type="button"
-                                                disabled={busyId === card.id}
-                                                className="pill-btn co-lifecycle-btn"
-                                                title="Hidden for 3 days — will resurface if no reply"
-                                                data-testid={`followup-3d-${card.id}`}
-                                                onClick={() => void handleDismissCard(card, "Follow Up 3d")}
-                                              >
-                                                Follow Up 3d
-                                              </button>
-                                              <button
-                                                type="button"
-                                                disabled={busyId === card.id}
-                                                className="pill-btn co-lifecycle-btn co-pass-btn"
-                                                data-testid={`pass-card-${card.id}`}
-                                                onClick={() => void handleDismissCard(card, "Pass")}
-                                              >
-                                                Pass
-                                              </button>
-                                            </div>
                                           )}
 
                                           {/* Expandable Bottom History (N) Accordion */}
@@ -2424,6 +2330,22 @@ export function App() {
                                             {roleName && (
                                               <span className="field-shop-city">{roleName}</span>
                                             )}
+                                            <span
+                                              className={`co-resume-badge ${
+                                                card.resume_sent_on_thread
+                                                  ? "is-on-file"
+                                                  : shouldAttachResumeForCard(card)
+                                                  ? "is-attached"
+                                                  : "is-none"
+                                              }`}
+                                              data-testid={`resume-badge-${card.id}`}
+                                            >
+                                              {card.resume_sent_on_thread
+                                                ? "✅ Resume On File"
+                                                : shouldAttachResumeForCard(card)
+                                                ? "📎 Greg_Duggan_Core_Resume.pdf (Attached)"
+                                                : "No Attachment"}
+                                            </span>
                                           </div>
                                         </div>
                                         <div className="field-shop-head-right">
@@ -2501,54 +2423,45 @@ export function App() {
                                                   </div>
                                                 ) : (
                                                   doneHistoryList.map((entry, idx) => {
-                                                    const entryKey = `${card.id}:${idx}`;
-                                                    const isEntryOpen = Boolean(expandedHistoryEntryKeys[entryKey]);
                                                     const normDir = normalizeHistoryDirection(entry.direction);
-                                                    const chLabel = formatHistoryChannelLabel(entry.channel);
                                                     const counterparty = cleanDisplayText(entry.counterparty || entityName);
-                                                    const subject = cleanDisplayText(entry.subject || entry.summary);
-                                                    const detail = cleanDisplayText(entry.detail || entry.summary);
+                                                    const subject = cleanDisplayText(entry.subject || "");
+                                                    const detail = cleanDisplayText(entry.detail || entry.summary || "");
+                                                    const atts = Array.isArray(entry.attachments) ? entry.attachments : [];
                                                     return (
-                                                      <div key={idx} className="co-history-item">
-                                                        <button
-                                                          type="button"
-                                                          className="co-history-row"
-                                                          aria-expanded={isEntryOpen}
-                                                          data-testid={`history-row-${card.id}-${idx}`}
-                                                          onClick={() =>
-                                                            setExpandedHistoryEntryKeys((prev) => ({
-                                                              ...prev,
-                                                              [entryKey]: !prev[entryKey],
-                                                            }))
-                                                          }
-                                                        >
-                                                          <div className="co-history-meta">
+                                                      <div
+                                                        key={idx}
+                                                        className="co-history-turn-card"
+                                                        data-testid={`history-turn-${card.id}-${idx}`}
+                                                      >
+                                                        <div className="co-history-meta">
+                                                          <span
+                                                            className={`co-history-dir ${
+                                                              normDir === "INBOUND" ? "is-in" : "is-out"
+                                                            }`}
+                                                          >
+                                                            {normDir}
+                                                          </span>
+                                                          <span className="co-history-cp">{counterparty}</span>
+                                                          <span className="co-history-ts">{entry.timestamp}</span>
+                                                          {atts.length > 0 && (
                                                             <span
-                                                              className={`co-history-dir ${
-                                                                normDir === "INBOUND" ? "is-in" : "is-out"
-                                                              }`}
+                                                              className="co-history-att-pill"
+                                                              data-testid={`history-att-${card.id}-${idx}`}
                                                             >
-                                                              {normDir}
+                                                              📎 {atts.join(", ")}
                                                             </span>
-                                                            <span className="co-history-ch">{chLabel}</span>
-                                                            <span className="co-history-cp">{counterparty}</span>
-                                                            <span className="co-history-ts">{entry.timestamp}</span>
-                                                            <span className="co-history-chev" aria-hidden="true">
-                                                              {isEntryOpen ? "▾" : "▸"}
-                                                            </span>
-                                                          </div>
-                                                        </button>
-                                                        {isEntryOpen && (
+                                                          )}
+                                                        </div>
+                                                        {subject && (
+                                                          <div className="co-history-subject">{subject}</div>
+                                                        )}
+                                                        {detail && (
                                                           <div
-                                                            className="co-history-drawer"
+                                                            className="co-history-detail"
                                                             data-testid={`history-detail-${card.id}-${idx}`}
                                                           >
-                                                            {subject && (
-                                                              <div className="co-history-subject">{subject}</div>
-                                                            )}
-                                                            {detail && (
-                                                              <div className="co-history-detail">{detail}</div>
-                                                            )}
+                                                            {detail}
                                                           </div>
                                                         )}
                                                       </div>
@@ -2933,29 +2846,58 @@ export function App() {
                               <div className="auto-snippet-list" data-testid="auto-sales-snippets">
                                 {activeVehicle.snippets.map((snip) => {
                                   const copyKey = `auto-snip-${snip.id}`;
+                                  const isOpen = Boolean(openAutoSnippetIds[snip.id]);
+                                  const caption =
+                                    snip.id === "messenger-dm"
+                                      ? "Paste into Facebook Messenger"
+                                      : snip.id === "shipping-receipts"
+                                        ? "Out-of-state / carrier reply"
+                                        : snip.hint;
                                   return (
-                                    <div key={snip.id} className="item-box auto-snippet-card">
-                                      <div className="auto-snippet-head">
-                                        <div>
-                                          <strong style={{ fontSize: 14 }}>{snip.label}</strong>
-                                          {snip.hint && (
+                                    <div key={snip.id} className="auto-snippet-accordion" data-testid={`auto-snippet-${snip.id}`}>
+                                      <button
+                                        type="button"
+                                        className="auto-specs-toggle auto-snippet-toggle"
+                                        aria-expanded={isOpen}
+                                        data-testid={`auto-snippet-toggle-${snip.id}`}
+                                        onClick={() =>
+                                          setOpenAutoSnippetIds((prev) => ({
+                                            ...prev,
+                                            [snip.id]: !prev[snip.id],
+                                          }))
+                                        }
+                                      >
+                                        <span className="section-label" style={{ margin: 0 }}>
+                                          {snip.label}
+                                        </span>
+                                        <span className="muted" style={{ fontSize: 12 }}>
+                                          {isOpen ? "Hide ▴" : "Show ▾"}
+                                        </span>
+                                      </button>
+                                      {isOpen && (
+                                        <div className="item-box auto-specs-card auto-snippet-card">
+                                          {caption && (
                                             <div className="muted" style={{ fontSize: 12 }}>
-                                              {snip.hint}
+                                              {caption}
                                             </div>
                                           )}
+                                          <div className="auto-snippet-preview" data-testid={`auto-snippet-text-${snip.id}`}>
+                                            {snip.text}
+                                          </div>
+                                          <div className="auto-snippet-actions">
+                                            <button
+                                              type="button"
+                                              className="auto-snippet-copy-pill"
+                                              data-testid={`auto-sales-copy-${snip.id}`}
+                                              onClick={() =>
+                                                handleCopyText(snip.text, snip.label, copyKey)
+                                              }
+                                            >
+                                              {copiedCardId === copyKey ? "✓ Copied" : "Copy"}
+                                            </button>
+                                          </div>
                                         </div>
-                                        <button
-                                          type="button"
-                                          className="pill-btn auto-copy-btn"
-                                          data-testid={`auto-sales-copy-${snip.id}`}
-                                          onClick={() =>
-                                            handleCopyText(snip.text, snip.label, copyKey)
-                                          }
-                                        >
-                                          {copiedCardId === copyKey ? "✓ Copied" : "Copy"}
-                                        </button>
-                                      </div>
-                                      <div className="auto-snippet-preview">{snip.text}</div>
+                                      )}
                                     </div>
                                   );
                                 })}

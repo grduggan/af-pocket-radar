@@ -20,6 +20,7 @@ export const STATUS_PILL_MAP: Record<string, string> = {
   "Follow Up 3d": "followup_3d",
   Skip: "skipped",
   Pass: "closed",
+  Archive: "closed",
 };
 
 export function resolveQueueChoices(item: Pick<OutboxQueueItem, "channel" | "choices">): string[] {

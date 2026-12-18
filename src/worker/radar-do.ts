@@ -140,12 +140,19 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         card_id TEXT NOT NULL,
         imap_ref TEXT NOT NULL,
         edited_body TEXT NOT NULL,
+        attach_resume INTEGER,
         status TEXT NOT NULL DEFAULT 'queued',
         created_at TEXT NOT NULL,
         sent_at TEXT,
         error TEXT
       );
     `);
+
+    try {
+      this.sql.exec("ALTER TABLE deal_reply_outbox ADD COLUMN attach_resume INTEGER");
+    } catch {
+      // Column already exists on upgraded DOs
+    }
 
     const purgedFlag = this.sql
       .exec<{ value: string }>("SELECT value FROM kv_store WHERE key = 'field_notes_purged_v3'")
@@ -390,6 +397,7 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         card_id: string;
         imap_ref: string;
         edited_body: string;
+        attach_resume?: number | null;
         status: string;
         created_at: string;
         sent_at: string | null;
@@ -404,6 +412,7 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         card_id: r.card_id,
         imap_ref: r.imap_ref,
         edited_body: r.edited_body,
+        ...(typeof r.attach_resume === "number" ? { attach_resume: r.attach_resume === 1 } : {}),
         status: (r.status as DealReplyOutboxEvent["status"]) || "queued",
         created_at: r.created_at,
         ...(r.sent_at ? { sent_at: r.sent_at } : {}),
@@ -868,7 +877,8 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
           choice === "Follow Up 3d" ||
           choice === "Hold 3d" ||
           choice === "Skip" ||
-          choice === "Pass")
+          choice === "Pass" ||
+          choice === "Archive")
       ) {
         const snap = this.loadSnapshot();
         const coFac = snap.factories.find((f) => f.slug === "contract-ops");
@@ -948,11 +958,13 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         card_id?: unknown;
         imap_ref?: unknown;
         edited_body?: unknown;
+        attach_resume?: unknown;
       }>(request);
       const action_id = typeof body?.action_id === "string" ? body.action_id.trim() : "";
       const card_id = typeof body?.card_id === "string" ? body.card_id.trim() : "";
       const imap_ref = typeof body?.imap_ref === "string" ? body.imap_ref.trim() : "";
       const edited_body = typeof body?.edited_body === "string" ? body.edited_body.trim() : "";
+      const attach_resume = typeof body?.attach_resume === "boolean" ? body.attach_resume : null;
       if (!action_id || !card_id || !imap_ref || !edited_body) {
         return jsonResponse({ ok: false, error: "action_id, card_id, imap_ref, and edited_body are required." }, 400);
       }
@@ -996,12 +1008,13 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         card_id
       );
       this.sql.exec(
-        `INSERT INTO deal_reply_outbox (action_id, card_id, imap_ref, edited_body, status, created_at)
-         VALUES (?, ?, ?, ?, 'queued', ?)`,
+        `INSERT INTO deal_reply_outbox (action_id, card_id, imap_ref, edited_body, attach_resume, status, created_at)
+         VALUES (?, ?, ?, ?, ?, 'queued', ?)`,
         action_id,
         card_id,
         imap_ref,
         edited_body,
+        attach_resume === null ? null : attach_resume ? 1 : 0,
         now
       );
       const event: DealReplyOutboxEvent = {
@@ -1010,6 +1023,7 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         card_id,
         imap_ref,
         edited_body,
+        ...(attach_resume !== null ? { attach_resume } : {}),
         status: "queued",
         created_at: now,
       };
