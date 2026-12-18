@@ -5,11 +5,14 @@ import {
   filterFunnelLeadsByStage,
   formatHistoryChannelLabel,
   FUNNEL_STAGES,
+  getFunnelPillExplanation,
   getFunnelStageCount,
   isCardPending,
   isLowOrStaleCard,
   normalizeHistoryDirection,
   partitionContractOpsCards,
+  partitionDeckZones,
+  resolveCardTurnState,
   resolveCardWorkflowType,
   resolveDealBadgeTone,
   resolveLeadHref,
@@ -463,5 +466,104 @@ describe("Contract-Ops Funnel Helpers", () => {
     const { dealReplies, portalAssists } = partitionContractOpsCards(cards);
     expect(dealReplies.map((c) => c.id)).toEqual(["setup-contra"]);
     expect(portalAssists).toHaveLength(0);
+  });
+
+  it("computes NEXT vs WAIT turn_state from history and sorts NEXT strictly above WAIT within each zone", () => {
+    const cards: PasteCard[] = [
+      {
+        id: "hn-wait",
+        card_type: "DEAL_REPLY",
+        workflow_type: "EMAIL_REPLY",
+        company: "HN",
+        role: "Dec 2026 Thread",
+        title: "HN — Dec 2026 Thread",
+        url: "",
+        score: 90,
+        status: "WARM",
+        paste_pitch: "Hi",
+        history: [
+          { timestamp: "2026-12-16", direction: "INBOUND", channel: "Email", summary: "Inbound" },
+          { timestamp: "2026-12-16", direction: "OUTBOUND", channel: "Email", summary: "Sent resume" },
+        ],
+      },
+      {
+        id: "flywheel-next",
+        card_type: "DEAL_REPLY",
+        workflow_type: "EMAIL_REPLY",
+        company: "We The Flywheel",
+        role: "AI Engineer",
+        title: "We The Flywheel — AI Engineer",
+        url: "",
+        score: 87,
+        status: "HOT",
+        paste_pitch: "Hi",
+        history: [
+          { timestamp: "2026-12-15", direction: "OUTBOUND", channel: "Email", summary: "Applied" },
+          { timestamp: "2026-12-15", direction: "INBOUND", channel: "Email", summary: "Assessment invite" },
+        ],
+      },
+      {
+        id: "portal-low",
+        card_type: "PORTAL_ASSIST",
+        workflow_type: "PORTAL_ASSIST",
+        company: "LowPortal",
+        role: "Eng",
+        title: "LowPortal — Eng",
+        url: "https://low.example",
+        score: 70,
+        status: "LOW",
+        tier_badge: "LOW / STALE",
+        paste_pitch: "Hi",
+      },
+      {
+        id: "portal-ready",
+        card_type: "PORTAL_ASSIST",
+        workflow_type: "PORTAL_ASSIST",
+        company: "ReadyPortal",
+        role: "Staff Eng",
+        title: "ReadyPortal — Staff Eng",
+        url: "https://ready.example",
+        score: 83,
+        status: "READY",
+        paste_pitch: "Hi",
+      },
+    ];
+    expect(resolveCardTurnState(cards[0])).toBe("WAIT");
+    expect(resolveCardTurnState(cards[1])).toBe("NEXT");
+    expect(resolveCardTurnState(cards[3])).toBe("NEXT");
+
+    const { emailLeads, portalLeads } = partitionDeckZones(cards);
+    expect(emailLeads.map((c) => c.id)).toEqual(["flywheel-next", "hn-wait"]);
+    expect(portalLeads.map((c) => c.id)).toEqual(["portal-ready", "portal-low"]);
+  });
+
+  it("formats tappable funnel pill explanations with real PST timestamps", () => {
+    const funnel: ContractOpsFunnel = {
+      schema_version: "1.0",
+      generated_at: "2026-12-17T22:31:00Z",
+      last_scraped_at: "2026-12-17T22:31:00Z",
+      last_wave_at: "2026-12-17T23:45:00Z",
+      summary: {
+        scraped_total: 50,
+        qualified_75_plus: 30,
+        quarantined_low_score: 20,
+        emailed_count: 11,
+        auto_posted_ats_count: 2,
+        portal_assist_pending: 14,
+        followups_sent: 0,
+        replies_hot: 1,
+        daily_cap_used: 0,
+        daily_cap_limit: 25,
+      },
+      leads: [],
+    };
+    const q = getFunnelPillExplanation("quarantined", funnel);
+    expect(q.title).toContain("Quarantined");
+    expect(q.description).toContain("70-point");
+    expect(q.timestampLabel).toContain("2026-12-17 14:31 PST");
+
+    const s = getFunnelPillExplanation("sent_today", funnel);
+    expect(s.title).toBe("Sent Today");
+    expect(s.timestampLabel).toContain("2026-12-17 15:45 PST");
   });
 });

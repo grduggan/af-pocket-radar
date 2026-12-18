@@ -207,6 +207,30 @@ export function sortDealsByUrgency(cards: readonly PasteCard[]): PasteCard[] {
   });
 }
 
+export type TurnState = "NEXT" | "WAIT";
+
+export function resolveCardTurnState(
+  card: Pick<PasteCard, "turn_state" | "history" | "status">
+): TurnState {
+  const explicit = String(card.turn_state || "").trim().toUpperCase();
+  if (explicit === "NEXT" || explicit === "WAIT") {
+    return explicit;
+  }
+  const hist = Array.isArray(card.history) ? card.history : [];
+  if (hist.length === 0) return "NEXT";
+  const last = hist[hist.length - 1];
+  const dir = normalizeHistoryDirection(last?.direction);
+  const st = String(card.status || "").trim().toUpperCase();
+  if (dir === "OUTBOUND" && !st.includes("FOLLOWUP")) {
+    return "WAIT";
+  }
+  return "NEXT";
+}
+
+export function isEmailZoneWorkflow(wf: CardWorkflowType): boolean {
+  return wf === "EMAIL_REPLY" || wf === "EMAIL_OUTREACH" || wf === "INFO_SETUP";
+}
+
 export function sortPocketRadarDeck(cards: readonly PasteCard[]): PasteCard[] {
   const deckTier = (card: PasteCard): number => {
     if (isLowOrStaleCard(card)) return 3;
@@ -219,6 +243,9 @@ export function sortPocketRadarDeck(cards: readonly PasteCard[]): PasteCard[] {
   return [...cards].sort((a, b) => {
     const dtDiff = deckTier(a) - deckTier(b);
     if (dtDiff !== 0) return dtDiff;
+    const turnA = resolveCardTurnState(a) === "NEXT" ? 0 : 1;
+    const turnB = resolveCardTurnState(b) === "NEXT" ? 0 : 1;
+    if (turnA !== turnB) return turnA - turnB;
     if (deckTier(a) === 0) {
       const tierDiff = computeDealUrgencyTier(a) - computeDealUrgencyTier(b);
       if (tierDiff !== 0) return tierDiff;
@@ -227,6 +254,126 @@ export function sortPocketRadarDeck(cards: readonly PasteCard[]): PasteCard[] {
     if (scoreDiff !== 0) return scoreDiff;
     return String(a.company || "").localeCompare(String(b.company || ""));
   });
+}
+
+export function partitionDeckZones(cards: readonly PasteCard[]): {
+  emailLeads: PasteCard[];
+  portalLeads: PasteCard[];
+} {
+  const emailRaw: PasteCard[] = [];
+  const portalRaw: PasteCard[] = [];
+  for (const card of cards) {
+    const wf = resolveCardWorkflowType(card);
+    if (isEmailZoneWorkflow(wf)) {
+      emailRaw.push(card);
+    } else {
+      portalRaw.push(card);
+    }
+  }
+  const sortZone = (list: PasteCard[]): PasteCard[] =>
+    [...list].sort((a, b) => {
+      const lowA = isLowOrStaleCard(a) ? 1 : 0;
+      const lowB = isLowOrStaleCard(b) ? 1 : 0;
+      if (lowA !== lowB) return lowA - lowB;
+      const turnA = resolveCardTurnState(a) === "NEXT" ? 0 : 1;
+      const turnB = resolveCardTurnState(b) === "NEXT" ? 0 : 1;
+      if (turnA !== turnB) return turnA - turnB;
+      const wfA = resolveCardWorkflowType(a);
+      const wfB = resolveCardWorkflowType(b);
+      const wfRank = (wf: CardWorkflowType): number => {
+        if (wf === "EMAIL_REPLY") return 0;
+        if (wf === "EMAIL_OUTREACH") return 1;
+        if (wf === "INFO_SETUP") return 2;
+        if (wf === "PORTAL_PLATFORM") return 0;
+        return 1;
+      };
+      const wrDiff = wfRank(wfA) - wfRank(wfB);
+      if (wrDiff !== 0) return wrDiff;
+      if (wfA === "EMAIL_REPLY" && wfB === "EMAIL_REPLY") {
+        const urgDiff = computeDealUrgencyTier(a) - computeDealUrgencyTier(b);
+        if (urgDiff !== 0) return urgDiff;
+      }
+      const scoreDiff = Number(b.score ?? 0) - Number(a.score ?? 0);
+      if (scoreDiff !== 0) return scoreDiff;
+      return String(a.company || "").localeCompare(String(b.company || ""));
+    });
+
+  return {
+    emailLeads: sortZone(emailRaw),
+    portalLeads: sortZone(portalRaw),
+  };
+}
+
+export type FunnelPillId =
+  | "scraped"
+  | "quarantined"
+  | "qualified"
+  | "emailed"
+  | "hot_replies"
+  | "sent_today";
+
+export function formatFunnelTimestampPst(iso?: string): string {
+  if (!iso) return "Pending sync";
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return iso;
+  const d = new Date(ms);
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Los_Angeles",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(d);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  return `${get("year")}-${get("month")}-${get("day")} ${get("hour")}:${get("minute")} PST`;
+}
+
+export function getFunnelPillExplanation(
+  pillId: FunnelPillId,
+  funnel: ContractOpsFunnel | undefined
+): { title: string; description: string; timestampLabel: string } {
+  const scrapedTs = formatFunnelTimestampPst(funnel?.last_scraped_at || funnel?.generated_at);
+  const waveTs = formatFunnelTimestampPst(funnel?.last_wave_at || funnel?.generated_at);
+  switch (pillId) {
+    case "scraped":
+      return {
+        title: "Scraped",
+        description: "Total raw contract leads parsed across HN, ATS boards, and job feeds.",
+        timestampLabel: `Last scan: ${scrapedTs}`,
+      };
+    case "quarantined":
+      return {
+        title: "Quarantined (<70)",
+        description: "Automatically filtered out because they scored below your 70-point fit threshold.",
+        timestampLabel: `Last scan: ${scrapedTs}`,
+      };
+    case "qualified":
+      return {
+        title: "Qualified (70+)",
+        description: "Leads meeting your 70+ fit & rate floor, prioritized with 75+ at the top.",
+        timestampLabel: `Last scan: ${scrapedTs}`,
+      };
+    case "emailed":
+      return {
+        title: "Emailed",
+        description: "Leads routed to direct founder/recruiter email outreach or reply.",
+        timestampLabel: `Last wave: ${waveTs}`,
+      };
+    case "hot_replies":
+      return {
+        title: "Hot Replies",
+        description: "Active inbound email or platform threads with high-intent responses.",
+        timestampLabel: `Last wave: ${waveTs}`,
+      };
+    case "sent_today":
+      return {
+        title: "Sent Today",
+        description: "Outbound emails and applications dispatched today against your daily safety cap.",
+        timestampLabel: `Last wave: ${waveTs}`,
+      };
+  }
 }
 
 export function normalizeHistoryDirection(direction?: string): "INBOUND" | "OUTBOUND" {

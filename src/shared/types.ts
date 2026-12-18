@@ -37,6 +37,7 @@ export interface PasteCard {
   id: string;
   card_type?: "DEAL_REPLY" | "EMAIL_OUTREACH" | "PORTAL_ASSIST" | "INFO_ACTION" | string;
   workflow_type?: "EMAIL_REPLY" | "EMAIL_OUTREACH" | "PORTAL_PLATFORM" | "PORTAL_ASSIST" | "INFO_SETUP" | string;
+  turn_state?: "NEXT" | "WAIT" | string;
   is_done?: boolean;
   tier_badge?: string;
   title: string;
@@ -130,6 +131,8 @@ export interface ContractOpsFunnelLead {
 export interface ContractOpsFunnel {
   schema_version: string;
   generated_at: string;
+  last_scraped_at?: string;
+  last_wave_at?: string;
   min_dispatch_score?: number;
   summary: ContractOpsFunnelSummary;
   leads: ContractOpsFunnelLead[];
