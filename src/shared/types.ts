@@ -344,6 +344,41 @@ export interface AutoSalesVehicle {
   last_qa_status?: string;
 }
 
+export interface GitOpsRepoEntry {
+  name: string;
+  url: string;
+  status: "GREEN" | "YELLOW" | "RED" | string;
+  is_archived?: boolean;
+  stars: number;
+  forks?: number;
+  homepage_url?: string;
+  topics?: string[];
+  has_local?: boolean;
+  local_path?: string | null;
+  parity: string;
+  dirty_count: number;
+  dirty_files?: string[];
+  red_reasons?: string[];
+  yellow_reasons?: string[];
+}
+
+export interface GitOpsAuditReport {
+  ok: boolean;
+  verdict: "GREEN" | "YELLOW" | "RED" | string;
+  overall: "GREEN" | "YELLOW" | "RED" | string;
+  owner: string;
+  generated_at: string;
+  total_repos?: number;
+  total_stars?: number;
+  total_forks?: number;
+  counts: {
+    GREEN: number;
+    YELLOW: number;
+    RED: number;
+  };
+  repos: GitOpsRepoEntry[];
+}
+
 export interface PocketSnapshot {
   schema_version: string;
   generated_at: string;
@@ -365,6 +400,7 @@ export interface PocketSnapshot {
   contract_ops_funnel?: ContractOpsFunnel;
   studio_field_ops?: StudioFieldOpsTarget[];
   auto_sales?: AutoSalesVehicle[];
+  git_ops_audit?: GitOpsAuditReport;
 }
 
 export interface DecisionRecord {
@@ -399,9 +435,10 @@ export type TriggerCommand =
   | "scan_contract_ops"
   | "run_factory_round"
   | "audit_factory"
-  | "contract_ops_dispatch_live";
+  | "contract_ops_dispatch_live"
+  | "run_git_audit";
 
-export type TriggerStatus = "queued" | "running" | "completed";
+export type TriggerStatus = "queued" | "running" | "completed" | "failed";
 
 export interface RemoteTrigger {
   id: string;

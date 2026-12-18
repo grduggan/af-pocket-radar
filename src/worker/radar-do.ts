@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { defaultEmptySnapshot } from "../shared/defaults";
 import { mergeFieldNotesIntoTargets, validateFieldNoteSubmission } from "../shared/studioFieldOps";
-import { VALID_TRIGGER_STATUSES, validateTriggerInput } from "../shared/triggers";
+import { STALE_TRIGGER_MS, VALID_TRIGGER_STATUSES, validateTriggerInput } from "../shared/triggers";
 import type {
   CompletedEntry,
   DealReplyOutboxEvent,
@@ -150,6 +150,16 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
 
     try {
       this.sql.exec("ALTER TABLE deal_reply_outbox ADD COLUMN attach_resume INTEGER");
+    } catch {
+      // Column already exists on upgraded DOs
+    }
+    try {
+      this.sql.exec("ALTER TABLE remote_triggers ADD COLUMN comp_tier TEXT");
+    } catch {
+      // Column already exists on upgraded DOs
+    }
+    try {
+      this.sql.exec("ALTER TABLE remote_triggers ADD COLUMN result_summary TEXT");
     } catch {
       // Column already exists on upgraded DOs
     }
@@ -509,17 +519,31 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
     }));
   }
 
+  private expireStaleTriggers(): void {
+    const cutoffIso = new Date(Date.now() - STALE_TRIGGER_MS).toISOString();
+    this.sql.exec(
+      `UPDATE remote_triggers
+       SET status = 'failed',
+           result_summary = COALESCE(NULLIF(TRIM(result_summary), ''), 'Timed out (90s guard) — tap to retry')
+       WHERE status = 'running' AND requested_at <= ?`,
+      cutoffIso
+    );
+  }
+
   private loadTriggers(statusFilter?: TriggerStatus): RemoteTrigger[] {
+    this.expireStaleTriggers();
     const rows = statusFilter
       ? this.sql
           .exec<{
             id: string;
             command: string;
             factory: string | null;
+            comp_tier: string | null;
             status: string;
             requested_at: string;
+            result_summary: string | null;
           }>(
-            "SELECT id, command, factory, status, requested_at FROM remote_triggers WHERE status = ? ORDER BY requested_at ASC LIMIT 40",
+            "SELECT id, command, factory, comp_tier, status, requested_at, result_summary FROM remote_triggers WHERE status = ? ORDER BY requested_at ASC LIMIT 40",
             statusFilter
           )
           .toArray()
@@ -528,18 +552,22 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
             id: string;
             command: string;
             factory: string | null;
+            comp_tier: string | null;
             status: string;
             requested_at: string;
+            result_summary: string | null;
           }>(
-            "SELECT id, command, factory, status, requested_at FROM remote_triggers ORDER BY requested_at DESC LIMIT 40"
+            "SELECT id, command, factory, comp_tier, status, requested_at, result_summary FROM remote_triggers ORDER BY requested_at DESC LIMIT 40"
           )
           .toArray();
     return rows.map((r) => ({
       id: r.id,
       command: r.command as TriggerCommand,
       ...(r.factory ? { factory: r.factory } : {}),
+      ...(r.comp_tier ? { comp_tier: r.comp_tier } : {}),
       status: r.status as TriggerStatus,
       requested_at: r.requested_at,
+      ...(r.result_summary ? { result_summary: r.result_summary } : {}),
     }));
   }
 
@@ -1150,8 +1178,8 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       return jsonResponse({ ok: true, triggers: this.loadTriggers() });
     }
 
-    if (method === "POST" && path === "/triggers") {
-      const body = await readJsonBody<{ command?: unknown; factory?: unknown }>(request);
+    if (method === "POST" && (path === "/triggers" || path === "/trigger")) {
+      const body = await readJsonBody<{ command?: unknown; factory?: unknown; comp_tier?: unknown }>(request);
       if (!body) return jsonResponse({ ok: false, error: "Invalid JSON payload" }, 400);
       const validated = validateTriggerInput(body);
       if (!validated.ok) {
@@ -1160,21 +1188,41 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       const id = `trg-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
       const requestedAt = new Date().toISOString();
       this.sql.exec(
-        `INSERT INTO remote_triggers (id, command, factory, status, requested_at)
-         VALUES (?, ?, ?, 'queued', ?)`,
+        `INSERT INTO remote_triggers (id, command, factory, comp_tier, status, requested_at)
+         VALUES (?, ?, ?, ?, 'queued', ?)`,
         id,
         validated.command,
         validated.factory ?? null,
+        validated.comp_tier ?? null,
         requestedAt
       );
       const trigger: RemoteTrigger = {
         id,
         command: validated.command,
         ...(validated.factory ? { factory: validated.factory } : {}),
+        ...(validated.comp_tier ? { comp_tier: validated.comp_tier } : {}),
         status: "queued",
         requested_at: requestedAt,
       };
       return jsonResponse({ ok: true, trigger, state: this.loadState() }, 201);
+    }
+
+    if (method === "POST" && path === "/triggers/ack") {
+      const body = await readJsonBody<{ id?: string; trigger_id?: string; status?: string; result_summary?: string }>(request);
+      if (!body) return jsonResponse({ ok: false, error: "Invalid JSON payload" }, 400);
+      const triggerId = String(body.id ?? body.trigger_id ?? "").trim();
+      if (!triggerId) return jsonResponse({ ok: false, error: "Trigger id is required" }, 400);
+      const nextStatus = String(body.status ?? "").trim() as TriggerStatus;
+      if (!VALID_TRIGGER_STATUSES.includes(nextStatus)) {
+        return jsonResponse({ ok: false, error: "Invalid trigger status" }, 400);
+      }
+      const resultSummary = typeof body.result_summary === "string" ? body.result_summary.trim().slice(0, 120) : null;
+      if (resultSummary !== null) {
+        this.sql.exec("UPDATE remote_triggers SET status = ?, result_summary = ? WHERE id = ?", nextStatus, resultSummary, triggerId);
+      } else {
+        this.sql.exec("UPDATE remote_triggers SET status = ? WHERE id = ?", nextStatus, triggerId);
+      }
+      return jsonResponse({ ok: true, triggers: this.loadTriggers(), state: this.loadState() });
     }
 
     if (method === "PATCH" && path.startsWith("/triggers/")) {
@@ -1184,13 +1232,18 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       } catch {
         return jsonResponse({ ok: false, error: "Invalid trigger id" }, 400);
       }
-      const body = await readJsonBody<{ status?: string }>(request);
+      const body = await readJsonBody<{ status?: string; result_summary?: string }>(request);
       if (!body) return jsonResponse({ ok: false, error: "Invalid JSON payload" }, 400);
       const nextStatus = String(body.status ?? "").trim() as TriggerStatus;
       if (!VALID_TRIGGER_STATUSES.includes(nextStatus)) {
         return jsonResponse({ ok: false, error: "Invalid trigger status" }, 400);
       }
-      this.sql.exec("UPDATE remote_triggers SET status = ? WHERE id = ?", nextStatus, triggerId);
+      const resultSummary = typeof body.result_summary === "string" ? body.result_summary.trim().slice(0, 120) : null;
+      if (resultSummary !== null) {
+        this.sql.exec("UPDATE remote_triggers SET status = ?, result_summary = ? WHERE id = ?", nextStatus, resultSummary, triggerId);
+      } else {
+        this.sql.exec("UPDATE remote_triggers SET status = ? WHERE id = ?", nextStatus, triggerId);
+      }
       return jsonResponse({ ok: true, triggers: this.loadTriggers(), state: this.loadState() });
     }
 

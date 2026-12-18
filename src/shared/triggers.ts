@@ -14,13 +14,17 @@ export const VALID_TRIGGER_COMMANDS: readonly TriggerCommand[] = [
   "run_factory_round",
   "audit_factory",
   "contract_ops_dispatch_live",
+  "run_git_audit",
 ];
 
 export const VALID_TRIGGER_STATUSES: readonly TriggerStatus[] = [
   "queued",
   "running",
   "completed",
+  "failed",
 ];
+
+export const STALE_TRIGGER_MS = 90_000;
 
 export interface QuickReconAction {
   command: Exclude<TriggerCommand, "run_factory_round" | "audit_factory">;
@@ -131,5 +135,7 @@ export function triggerCommandLabel(command: TriggerCommand): string {
       return "Audit Studio";
     case "contract_ops_dispatch_live":
       return "Dispatch Wave";
+    case "run_git_audit":
+      return "Run Git Audit";
   }
 }

@@ -1,8 +1,10 @@
 import type {
+  CompTierKey,
   ContractOpsDispatchWave,
   ContractOpsFunnel,
   ContractOpsFunnelLead,
   ContractOpsFunnelStage,
+  ContractOpsTierCounts,
   PasteCard,
 } from "./types";
 
@@ -574,5 +576,150 @@ export function computeContractOpsStatusStrip(
     hotDeals: dealReplies.length,
     buffer: `${Math.min(bufferReady, 15)}/15`,
     nextWave: `${next.label} PST`,
+  };
+}
+
+export interface ExecTelemetryBoard {
+  lastWaveAt: string;
+  nextWaveAt: string;
+  dailyCapUsed: number;
+  dailyCapLimit: number;
+  tierCounts: ContractOpsTierCounts;
+  awaitingYouNext: number;
+  awaitingReplyWait: number;
+  followUpsSent: number;
+  closedDone: number;
+  hotReplies: number;
+  filteredHeld: number;
+  recentRuns: string[];
+}
+
+export function formatWaveHHMM(val?: string | null): string {
+  const raw = String(val || "").trim();
+  if (!raw) return "--:--";
+  const hmMatch = raw.match(/^(\d{1,2}):(\d{2})$/);
+  if (hmMatch) {
+    return `${hmMatch[1].padStart(2, "0")}:${hmMatch[2]}`;
+  }
+  const ms = Date.parse(raw);
+  if (Number.isNaN(ms)) return "--:--";
+  const d = new Date(ms);
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Los_Angeles",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(d);
+  const hh = parts.find((p) => p.type === "hour")?.value ?? "00";
+  const mm = parts.find((p) => p.type === "minute")?.value ?? "00";
+  return `${hh === "24" ? "00" : hh}:${mm}`;
+}
+
+export function computeNextWavePstHHMM(now: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Los_Angeles",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(now);
+  const hh = Number(parts.find((p) => p.type === "hour")?.value ?? "0") % 24;
+  const mm = Number(parts.find((p) => p.type === "minute")?.value ?? "0");
+  const curMins = hh * 60 + mm;
+  const slots = [
+    { mins: 8 * 60 + 30, label: "08:30" },
+    { mins: 11 * 60 + 30, label: "11:30" },
+    { mins: 14 * 60 + 30, label: "14:30" },
+    { mins: 17 * 60 + 30, label: "17:30" },
+  ];
+  return (slots.find((s) => s.mins > curMins) ?? slots[0]).label;
+}
+
+export function resolveExecTelemetryBoard(params: {
+  funnel: ContractOpsFunnel | undefined;
+  deckCards: readonly PasteCard[];
+  sentDoneDeals: readonly PasteCard[];
+  resolveTier: (card: PasteCard) => CompTierKey;
+  snapshotGeneratedAt?: string;
+  now?: Date;
+}): ExecTelemetryBoard {
+  const { funnel, deckCards, sentDoneDeals, resolveTier, snapshotGeneratedAt, now = new Date() } = params;
+  const lastWaveAt =
+    formatWaveHHMM(funnel?.last_wave_at) !== "--:--"
+      ? formatWaveHHMM(funnel?.last_wave_at)
+      : formatWaveHHMM(funnel?.generated_at || snapshotGeneratedAt);
+  const nextWaveAt =
+    formatWaveHHMM(funnel?.next_wave_at) !== "--:--"
+      ? formatWaveHHMM(funnel?.next_wave_at)
+      : computeNextWavePstHHMM(now);
+  const dailyCapUsed = Number(funnel?.summary?.daily_cap_used ?? 0) || 0;
+  const dailyCapLimit = Number(funnel?.summary?.daily_cap_limit ?? 25) || 25;
+
+  const computedTiers: ContractOpsTierCounts = {
+    T4_150_PLUS: 0,
+    T3_115_149: 0,
+    T2_90_114: 0,
+    T1_75_89: 0,
+  };
+  for (const c of deckCards) {
+    const t = resolveTier(c);
+    computedTiers[t] += 1;
+  }
+  const tierCounts: ContractOpsTierCounts = funnel?.tier_counts
+    ? {
+        T4_150_PLUS: Number(funnel.tier_counts.T4_150_PLUS ?? computedTiers.T4_150_PLUS) || 0,
+        T3_115_149: Number(funnel.tier_counts.T3_115_149 ?? computedTiers.T3_115_149) || 0,
+        T2_90_114: Number(funnel.tier_counts.T2_90_114 ?? computedTiers.T2_90_114) || 0,
+        T1_75_89: Number(funnel.tier_counts.T1_75_89 ?? computedTiers.T1_75_89) || 0,
+      }
+    : computedTiers;
+
+  const computedNext = deckCards.filter((c) => resolveCardTurnState(c) === "NEXT").length;
+  const computedWait = sentDoneDeals.filter(
+    (c) => resolveCardTurnState(c) === "WAIT" && !c.is_done && !c.sent_at
+  ).length;
+  const computedDone = sentDoneDeals.filter(
+    (c) => Boolean(c.is_done || c.sent_at || String(c.status || "").toUpperCase() === "SENT_ACKED")
+  ).length;
+
+  const awaitingYouNext =
+    typeof funnel?.awaiting_you_next === "number" ? funnel.awaiting_you_next : computedNext;
+  const awaitingReplyWait =
+    typeof funnel?.awaiting_reply_wait === "number" ? funnel.awaiting_reply_wait : computedWait;
+  const followUpsSent =
+    typeof funnel?.follow_ups_sent === "number"
+      ? funnel.follow_ups_sent
+      : Number(funnel?.summary?.followups_sent ?? 0) || 0;
+  const closedDone =
+    typeof funnel?.closed_done === "number" ? funnel.closed_done : computedDone;
+  const hotReplies =
+    typeof funnel?.hot_replies === "number"
+      ? funnel.hot_replies
+      : Number(funnel?.summary?.replies_hot ?? 0) || 0;
+  const filteredHeld =
+    typeof funnel?.filtered_held === "number"
+      ? funnel.filtered_held
+      : getQuarantinedCount(funnel);
+
+  const qualifiedCount = Number(funnel?.summary?.qualified_75_plus ?? deckCards.length) || 0;
+  const recentRuns =
+    Array.isArray(funnel?.recent_runs) && funnel.recent_runs.length > 0
+      ? funnel.recent_runs.slice(0, 3)
+      : [
+          `${lastWaveAt !== "--:--" ? lastWaveAt : "Latest"} Wave · ${dailyCapUsed}/${dailyCapLimit} sent · +${qualifiedCount} qualified`,
+        ];
+
+  return {
+    lastWaveAt,
+    nextWaveAt,
+    dailyCapUsed,
+    dailyCapLimit,
+    tierCounts,
+    awaitingYouNext,
+    awaitingReplyWait,
+    followUpsSent,
+    closedDone,
+    hotReplies,
+    filteredHeld,
+    recentRuns,
   };
 }

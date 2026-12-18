@@ -18,6 +18,7 @@ import {
   resolveScoreTier,
   resolveCardWorkflowType,
   resolveDealBadgeTone,
+  resolveExecTelemetryBoard,
   resolveLeadHref,
   sortDealsByUrgency,
   sortPocketRadarDeck,
@@ -591,5 +592,74 @@ describe("Contract-Ops Funnel Helpers", () => {
     const s = getFunnelPillExplanation("sent_today", funnel);
     expect(s.title).toBe("Sent Today");
     expect(s.timestampLabel).toContain("2026-12-17 15:45 PST");
+  });
+
+  it("computes deterministic Executive Telemetry Board fallbacks without undefined values", () => {
+    const board = resolveExecTelemetryBoard({
+      funnel: undefined,
+      deckCards: [
+        {
+          id: "c1",
+          title: "Alpha",
+          company: "Alpha",
+          role: "Principal AI Architect",
+          url: "https://example.com/1",
+          comp_tier: "T4_150_PLUS",
+          turn_state: "NEXT",
+          paste_pitch: "Pitch",
+          status: "HOT",
+        },
+        {
+          id: "c2",
+          title: "Beta",
+          company: "Beta",
+          role: "Senior Engineer",
+          url: "https://example.com/2",
+          comp_tier: "T3_115_149",
+          turn_state: "NEXT",
+          paste_pitch: "Pitch",
+          status: "WARM",
+        },
+      ],
+      sentDoneDeals: [
+        {
+          id: "c3",
+          title: "Gamma",
+          company: "Gamma",
+          role: "Contract Dev",
+          url: "https://example.com/3",
+          comp_tier: "T2_90_114",
+          turn_state: "WAIT",
+          paste_pitch: "Pitch",
+          status: "WARM",
+        },
+        {
+          id: "c4",
+          title: "Delta",
+          company: "Delta",
+          role: "Quick Strike",
+          url: "https://example.com/4",
+          comp_tier: "T1_75_89",
+          is_done: true,
+          paste_pitch: "Pitch",
+          status: "SENT_ACKED",
+        },
+      ],
+      resolveTier: (c) => (c.comp_tier as "T4_150_PLUS") || "T2_90_114",
+      snapshotGeneratedAt: "2026-12-18T18:30:00Z",
+      now: new Date("2026-12-18T18:30:00Z"),
+    });
+    expect(board.lastWaveAt).toBe("10:30");
+    expect(board.nextWaveAt).toBe("11:30");
+    expect(board.tierCounts).toEqual({
+      T4_150_PLUS: 1,
+      T3_115_149: 1,
+      T2_90_114: 0,
+      T1_75_89: 0,
+    });
+    expect(board.awaitingYouNext).toBe(2);
+    expect(board.awaitingReplyWait).toBe(1);
+    expect(board.closedDone).toBe(1);
+    expect(board.recentRuns.length).toBeGreaterThanOrEqual(1);
   });
 });

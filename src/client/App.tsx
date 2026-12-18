@@ -16,11 +16,6 @@ import {
 } from "../shared/factoryHealth";
 import { campusTheme } from "../shared/factoryPalette";
 import {
-  computeContractOpsStatusStrip,
-  type FunnelPillId,
-  getFunnelPillExplanation,
-  getFunnelStageCount,
-  getQuarantinedCount,
   isLowOrStaleCard,
   normalizeHistoryDirection,
   partitionContractOpsCards,
@@ -28,7 +23,7 @@ import {
   resolveCardTurnState,
   resolveCardWorkflowType,
   resolveDealBadgeTone,
-  resolveScoreTier,
+  resolveExecTelemetryBoard,
   sortPocketRadarDeck,
 } from "../shared/contractOpsFunnel";
 import { resolveQueueChoices } from "../shared/outbox";
@@ -216,10 +211,10 @@ export function App() {
   const [tab, setTab] = useState<TabId>("board");
   const [focusedSlug, setFocusedSlug] = useState<string | null>(null);
   const [expandedNewsId, setExpandedNewsId] = useState<string | null>(null);
-  const [selectedFunnelPill, setSelectedFunnelPill] = useState<FunnelPillId | null>(null);
-  const [coDrawerOpen, setCoDrawerOpen] = useState(false);
   const [expandedDealCardId, setExpandedDealCardId] = useState<string | null | undefined>(undefined);
   const [waitingDoneOpen, setWaitingDoneOpen] = useState(false);
+  const [tierEmailOpen, setTierEmailOpen] = useState<Record<string, boolean>>({});
+  const [tierPortalOpen, setTierPortalOpen] = useState<Record<string, boolean>>({});
   const [expandedDoneCardId, setExpandedDoneCardId] = useState<string | null>(null);
   const [expandedReplyIds, setExpandedReplyIds] = useState<Record<string, boolean>>({});
   const [expandedHistoryIds, setExpandedHistoryIds] = useState<Record<string, boolean>>({});
@@ -246,8 +241,18 @@ export function App() {
 
   const [studioSubApp, setStudioSubApp] = useState<"grid" | "field-ops">("grid");
   const [autoSalesVehicleSlug, setAutoSalesVehicleSlug] = useState<string | null>(null);
+  const [appFoundrySubApp, setAppFoundrySubApp] = useState<
+    "grid" | "git-ops" | "pocket-radar" | "fleet-studio"
+  >("grid");
   const [coTierSlug, setCoTierSlug] = useState<CompTierKey | null>(null);
-  const [coSubFilter, setCoSubFilter] = useState<"ALL" | "EMAIL" | "PORTAL" | "NEXT">("ALL");
+  const [coHubGlanceOpen, setCoHubGlanceOpen] = useState<boolean>(false);
+  const [coTierGlanceOpen, setCoTierGlanceOpen] = useState<Record<string, boolean>>({});
+  const [coHubMetric, setCoHubMetric] = useState<
+    "next" | "wait" | "followups" | "done" | "hot" | "filtered" | null
+  >(null);
+  const [coTierMetric, setCoTierMetric] = useState<
+    "next" | "wait" | "followups" | "done" | "hot" | "filtered" | null
+  >(null);
   const [aiAvailable, setAiAvailable] = useState<boolean>(true);
   const [rewritingCardIds, setRewritingCardIds] = useState<Record<string, boolean>>({});
   const [autoSalesSpecsOpen, setAutoSalesSpecsOpen] = useState<boolean>(true);
@@ -732,15 +737,23 @@ export function App() {
     }
   };
 
-  const handleTrigger = async (command: TriggerCommand, factory?: string) => {
-    const key = factory ? `trigger:${command}:${factory}` : `trigger:${command}`;
+  const handleTrigger = async (command: TriggerCommand, factory?: string, compTier?: CompTierKey) => {
+    const key = compTier
+      ? `trigger:${command}:${compTier}`
+      : factory
+      ? `trigger:${command}:${factory}`
+      : `trigger:${command}`;
     setBusyId(key);
     try {
       const res = await fetch("/api/triggers", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "same-origin",
-        body: JSON.stringify({ command, ...(factory ? { factory } : {}) }),
+        body: JSON.stringify({
+          command,
+          ...(factory ? { factory } : {}),
+          ...(compTier ? { comp_tier: compTier } : {}),
+        }),
       });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
@@ -1345,9 +1358,64 @@ export function App() {
                   >
                     {selectedFactory.slug === "studio" ||
                     selectedFactory.slug === "auto-sales" ||
+                    selectedFactory.slug === "app-foundry" ||
                     (selectedFactory.slug === "contract-ops" && Boolean(coTierSlug)) ? (
-                      <div className="studio-compact-topbar" data-testid={selectedFactory.slug === "studio" ? "studio-topbar" : "auto-sales-topbar"}>
-                        {selectedFactory.slug === "studio" && studioSubApp === "field-ops" ? (
+                      <div
+                        className="studio-compact-topbar"
+                        data-testid={
+                          selectedFactory.slug === "studio"
+                            ? "studio-topbar"
+                            : selectedFactory.slug === "app-foundry"
+                            ? "app-foundry-topbar"
+                            : "auto-sales-topbar"
+                        }
+                      >
+                        {selectedFactory.slug === "app-foundry" ? (
+                          <>
+                            <button
+                              type="button"
+                              className="compact-back-btn"
+                              aria-label={appFoundrySubApp === "grid" ? "Back to Home" : "Back to App Foundry"}
+                              data-testid="app-foundry-back-btn"
+                              onClick={() => {
+                                if (appFoundrySubApp !== "grid") {
+                                  setAppFoundrySubApp("grid");
+                                } else {
+                                  setFocusedSlug(null);
+                                }
+                              }}
+                            >
+                              «
+                            </button>
+                            <h2 className="studio-topbar-title">
+                              <span aria-hidden="true">
+                                {appFoundrySubApp === "git-ops"
+                                  ? "🔀"
+                                  : appFoundrySubApp === "pocket-radar"
+                                  ? "📡"
+                                  : appFoundrySubApp === "fleet-studio"
+                                  ? "🎛️"
+                                  : selBadge}
+                              </span>
+                              <span>
+                                {appFoundrySubApp === "git-ops"
+                                  ? "App Foundry / Git Ops"
+                                  : appFoundrySubApp === "pocket-radar"
+                                  ? "App Foundry / Pocket Radar"
+                                  : appFoundrySubApp === "fleet-studio"
+                                  ? "App Foundry / Fleet Studio"
+                                  : formatFactoryTitle(selectedFactory.slug)}
+                              </span>
+                            </h2>
+                            <span
+                              className={`freshness-pill ${freshness.stale ? "is-stale" : ""}`}
+                              style={{ marginLeft: "auto", fontSize: 11 }}
+                              data-testid="app-foundry-synced-pill"
+                            >
+                              Synced {freshness.label}
+                            </span>
+                          </>
+                        ) : selectedFactory.slug === "studio" && studioSubApp === "field-ops" ? (
                           <>
                             <button
                               type="button"
@@ -1422,49 +1490,49 @@ export function App() {
                       </div>
                     ) : (
                       <>
-                        <div className="detail-nav-row">
-                          <span className="muted" style={{ fontSize: 12 }}>
-                            {selectedFactory.slug === "contract-ops" ? "Live Pipeline" : selectedFactory.domain}
-                          </span>
-                          <div className="detail-nav-actions">
-                            {selectedFactory.slug !== "contract-ops" && (
+                        {selectedFactory.slug !== "contract-ops" && (
+                          <div className="detail-nav-row">
+                            <span className="muted" style={{ fontSize: 12 }}>
+                              {selectedFactory.domain}
+                            </span>
+                            <div className="detail-nav-actions">
                               <span className="muted">{selectedFactory.domain}</span>
-                            )}
-                            {selectedFactory.slug !== "contract-ops" && (() => {
-                              const factoryTrigger = findActiveTrigger(
-                                triggers,
-                                "run_factory_round",
-                                selectedFactory.slug
-                              );
-                              const isTriggerBusy =
-                                busyId === `trigger:run_factory_round:${selectedFactory.slug}`;
-                              return (
-                                <button
-                                  type="button"
-                                  data-testid="trigger-run_factory_round"
-                                  disabled={isTriggerBusy || Boolean(factoryTrigger)}
-                                  className={`recon-btn recon-btn-compact ${
-                                    factoryTrigger ? `is-${factoryTrigger.status}` : ""
-                                  }`}
-                                  onClick={() =>
-                                    void handleTrigger("run_factory_round", selectedFactory.slug)
-                                  }
-                                >
-                                  {factoryTrigger && (
-                                    <span className="recon-dot" aria-hidden="true" />
-                                  )}
-                                  <span>
-                                    {factoryTrigger
-                                      ? factoryTrigger.status === "running"
-                                        ? "Running…"
-                                        : "Queued…"
-                                      : "Run Recon"}
-                                  </span>
-                                </button>
-                              );
-                            })()}
+                              {(() => {
+                                const factoryTrigger = findActiveTrigger(
+                                  triggers,
+                                  "run_factory_round",
+                                  selectedFactory.slug
+                                );
+                                const isTriggerBusy =
+                                  busyId === `trigger:run_factory_round:${selectedFactory.slug}`;
+                                return (
+                                  <button
+                                    type="button"
+                                    data-testid="trigger-run_factory_round"
+                                    disabled={isTriggerBusy || Boolean(factoryTrigger)}
+                                    className={`recon-btn recon-btn-compact ${
+                                      factoryTrigger ? `is-${factoryTrigger.status}` : ""
+                                    }`}
+                                    onClick={() =>
+                                      void handleTrigger("run_factory_round", selectedFactory.slug)
+                                    }
+                                  >
+                                    {factoryTrigger && (
+                                      <span className="recon-dot" aria-hidden="true" />
+                                    )}
+                                    <span>
+                                      {factoryTrigger
+                                        ? factoryTrigger.status === "running"
+                                          ? "Running…"
+                                          : "Queued…"
+                                        : "Run Recon"}
+                                    </span>
+                                  </button>
+                                );
+                              })()}
+                            </div>
                           </div>
-                        </div>
+                        )}
                         {selectedFactory.slug !== "contract-ops" && (
                           <div className="detail-head">
                             <div style={{ minWidth: 0 }}>
@@ -1486,12 +1554,10 @@ export function App() {
                       </>
                     )}
 
-                    {(selectedFactory.slug === "app-foundry" ||
-                      selectedFactory.slug === "core" ||
+                    {(selectedFactory.slug === "core" ||
                       selectedFactory.slug === "home") && (
                       <div className="detail-recon-actions" data-testid="factory-relocated-actions">
-                        {(selectedFactory.slug === "app-foundry" ||
-                          selectedFactory.slug === "core") && (
+                        {selectedFactory.slug === "core" && (
                           <>
                             {(() => {
                               const active = findActiveTrigger(triggers, "run_rounds");
@@ -1655,79 +1721,283 @@ export function App() {
                         </form>
                       )}
 
-                    {selectedFactory.slug === "app-foundry" && state?.snapshot.last_run && (
-                      <div className="item-box last-run-card" data-testid="last-agent-run">
-                        <div className="last-run-head">
-                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                            <span className="section-label" style={{ margin: 0 }}>
-                              Last Agent Run
-                            </span>
-                            <span
-                              className={`last-run-badge ${
-                                state.snapshot.last_run.status === "FAIL"
-                                  ? "is-fail"
-                                  : "is-pass"
-                              }`}
-                            >
-                              {state.snapshot.last_run.status}
-                            </span>
-                            <span className="muted" style={{ fontSize: 12 }}>
-                              {state.snapshot.last_run.workspace}
-                            </span>
-                          </div>
-                          <span className="muted" style={{ fontSize: 12 }}>
-                            {state.snapshot.last_run.relative_ts ||
-                              state.snapshot.last_run.timestamp}
-                          </span>
-                        </div>
-                        <div className="last-run-outcome">
-                          {state.snapshot.last_run.summary_lines?.[0] ||
-                            state.snapshot.last_run.objective ||
-                            "Run completed"}
-                        </div>
-                        <div className="last-run-meta muted">
-                          {state.snapshot.last_run.tests_passed
-                            ? `Tests: ${state.snapshot.last_run.tests_passed}`
-                            : ""}
-                          {state.snapshot.last_run.tests_passed &&
-                          state.snapshot.last_run.report_name
-                            ? " · "
-                            : ""}
-                          {state.snapshot.last_run.report_name
-                            ? `Report: ${state.snapshot.last_run.report_name}`
-                            : ""}
-                        </div>
-                      </div>
-                    )}
+                    {selectedFactory.slug === "app-foundry" && (() => {
+                      const gitAudit = state?.snapshot.git_ops_audit ?? null;
+                      const gitRepos = gitAudit?.repos ?? [];
+                      const gitTrigger = findActiveTrigger(triggers, "run_git_audit");
+                      const isGitBusy = busyId === "trigger:run_git_audit";
+                      const totalStars =
+                        gitAudit?.total_stars ??
+                        gitRepos.reduce((acc, r) => acc + (r.stars || 0), 0);
+                      const overallStatus = String(gitAudit?.overall || "YELLOW").toUpperCase();
+                      const overallOrb =
+                        overallStatus === "GREEN"
+                          ? "🟢"
+                          : overallStatus === "RED"
+                          ? "🔴"
+                          : "🟡";
 
-                    {selectedFactory.dirty_files > 0 &&
-                      selectedFactory.slug !== "contract-ops" &&
-                      selectedFactory.slug !== "studio" &&
-                      selectedFactory.slug !== "auto-sales" && (
-                      <div className="item-box git-dirty-box">
-                        <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                          <strong style={{ fontSize: 14 }}>Loose Git State</strong>
-                          <span className="status-pill tone-ready">
-                            🟡 {selectedFactory.dirty_files} uncommitted
-                          </span>
-                        </div>
-                        {Array.isArray(selectedFactory.loose_files) &&
-                        selectedFactory.loose_files.length > 0 ? (
-                          <ul className="loose-files-list">
-                            {selectedFactory.loose_files.map((file) => (
-                              <li key={file}>
-                                <code>{file}</code>
-                              </li>
-                            ))}
-                          </ul>
-                        ) : (
-                          <div className="muted">
-                            {selectedFactory.dirty_files} modified or untracked file(s) in working
-                            tree.
+                      if (appFoundrySubApp === "git-ops") {
+                        return (
+                          <div className="auto-sales-detail" data-testid="app-foundry-git-ops-detail">
+                            <div className="auto-summary-card" style={{ gap: 10 }}>
+                              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                                  <span style={{ fontWeight: 700, fontSize: 15 }}>
+                                    {overallOrb} Git Ops ({overallStatus})
+                                  </span>
+                                  <span className="muted" style={{ fontSize: 12 }}>
+                                    ★ {totalStars} · {gitRepos.length} public repos
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  data-testid="trigger-run_git_audit"
+                                  disabled={isGitBusy || Boolean(gitTrigger)}
+                                  className={`recon-btn recon-btn-compact ${
+                                    gitTrigger ? `is-${gitTrigger.status}` : ""
+                                  }`}
+                                  onClick={() => void handleTrigger("run_git_audit")}
+                                >
+                                  {gitTrigger && <span className="recon-dot" aria-hidden="true" />}
+                                  <span>
+                                    {gitTrigger
+                                      ? gitTrigger.status === "running"
+                                        ? "Auditing…"
+                                        : "Queued…"
+                                      : "Run Git Audit"}
+                                  </span>
+                                </button>
+                              </div>
+                              {gitAudit && (
+                                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", fontSize: 12 }}>
+                                  <span className="auto-status-pill is-live">
+                                    🟢 {gitAudit.counts.GREEN} Green
+                                  </span>
+                                  <span className="auto-status-pill">
+                                    🟡 {gitAudit.counts.YELLOW} Yellow
+                                  </span>
+                                  <span className="auto-status-pill">
+                                    🔴 {gitAudit.counts.RED} Red
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+
+                            {gitRepos.length === 0 ? (
+                              <div className="item-box muted">
+                                No Git Ops audit synced yet. Tap <strong>Run Git Audit</strong> or run <code>pocket_sync.py</code>.
+                              </div>
+                            ) : (
+                              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                                {gitRepos.map((repo) => {
+                                  const st = String(repo.status || "YELLOW").toUpperCase();
+                                  const orb = st === "GREEN" ? "🟢" : st === "RED" ? "🔴" : "🟡";
+                                  const reasons = [
+                                    ...(repo.red_reasons ?? []),
+                                    ...(repo.yellow_reasons ?? []),
+                                  ];
+                                  return (
+                                    <a
+                                      key={repo.name}
+                                      href={repo.url || `https://github.com/grduggan/${repo.name}`}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="auto-vehicle-hero-tile"
+                                      style={{ textDecoration: "none", color: "inherit", padding: "10px 12px" }}
+                                    >
+                                      <div className="auto-hero-body">
+                                        <div className="auto-hero-title-row">
+                                          <span className="auto-hero-title" style={{ fontSize: 14 }}>
+                                            {orb} {repo.name}
+                                          </span>
+                                          <span className="muted" style={{ fontSize: 12, fontWeight: 600 }}>
+                                            ★ {repo.stars}
+                                          </span>
+                                        </div>
+                                        <div className="auto-hero-meta-row">
+                                          <span className="muted" style={{ fontSize: 12 }}>
+                                            {repo.parity}
+                                            {repo.dirty_count > 0 ? ` · ${repo.dirty_count} dirty` : ""}
+                                            {reasons.length > 0 ? ` · ${reasons.join(", ")}` : ""}
+                                          </span>
+                                        </div>
+                                      </div>
+                                      <span className="auto-hero-chevron" aria-hidden="true">↗</span>
+                                    </a>
+                                  );
+                                })}
+                              </div>
+                            )}
                           </div>
-                        )}
-                      </div>
-                    )}
+                        );
+                      }
+
+                      if (appFoundrySubApp === "pocket-radar") {
+                        const activeRounds = findActiveTrigger(triggers, "run_rounds");
+                        const isRoundsBusy = busyId === "trigger:run_rounds";
+                        return (
+                          <div className="auto-sales-detail" data-testid="app-foundry-pocket-radar-detail">
+                            <div className="auto-summary-card" style={{ gap: 10 }}>
+                              <div className="auto-hero-title-row">
+                                <span className="auto-hero-title">📡 Pocket Radar</span>
+                                <span className="auto-status-pill is-live">LIVE</span>
+                              </div>
+                              <div className="muted" style={{ fontSize: 12 }}>
+                                Mobile telemetry PWA on Cloudflare Workers + SQLite Durable Objects.
+                              </div>
+                              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                                <a
+                                  href="https://af-pocket-radar.unclesquatch.workers.dev"
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="recon-btn recon-btn-compact"
+                                  style={{ textDecoration: "none" }}
+                                >
+                                  Open Live ↗
+                                </a>
+                                <button
+                                  type="button"
+                                  data-testid="trigger-run_rounds"
+                                  disabled={isRoundsBusy || Boolean(activeRounds)}
+                                  className={`recon-btn recon-btn-compact ${
+                                    activeRounds ? `is-${activeRounds.status}` : ""
+                                  }`}
+                                  onClick={() => void handleTrigger("run_rounds")}
+                                >
+                                  {activeRounds && <span className="recon-dot" aria-hidden="true" />}
+                                  <span>
+                                    {activeRounds
+                                      ? activeRounds.status === "running"
+                                        ? "Rounds Running…"
+                                        : "Rounds Queued…"
+                                      : "Run Rounds"}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid="open-queue-prompt"
+                                  className={`recon-btn recon-btn-compact ${
+                                    promptDrawerOpen ? "is-running" : ""
+                                  }`}
+                                  onClick={() => setPromptDrawerOpen((prev) => !prev)}
+                                >
+                                  <span>Queue Prompt</span>
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      }
+
+                      if (appFoundrySubApp === "fleet-studio") {
+                        return (
+                          <div className="auto-sales-detail" data-testid="app-foundry-fleet-studio-detail">
+                            <div className="auto-summary-card" style={{ gap: 10 }}>
+                              <div className="auto-hero-title-row">
+                                <span className="auto-hero-title">🎛️ Fleet Studio</span>
+                                <span className="auto-status-pill is-live">LIVE</span>
+                              </div>
+                              <div className="muted" style={{ fontSize: 12 }}>
+                                Multi-agent & edge site fleet studio on Cloudflare Workers with spend caps & 1-tap rollback.
+                              </div>
+                              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                                <a
+                                  href="https://af-fleet-studio.unclesquatch.workers.dev"
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="recon-btn recon-btn-compact"
+                                  style={{ textDecoration: "none" }}
+                                >
+                                  Open Live ↗
+                                </a>
+                                <a
+                                  href="https://github.com/grduggan/af-fleet-studio"
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="recon-btn recon-btn-compact"
+                                  style={{ textDecoration: "none" }}
+                                >
+                                  GitHub ↗
+                                </a>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div className="studio-subapp-section" data-testid="app-foundry-grid">
+                          <div className="auto-vehicle-list">
+                            <button
+                              type="button"
+                              className="auto-vehicle-hero-tile"
+                              data-testid="app-foundry-tile-git-ops"
+                              onClick={() => setAppFoundrySubApp("git-ops")}
+                            >
+                              <div className="auto-hero-icon" aria-hidden="true">🔀</div>
+                              <div className="auto-hero-body">
+                                <div className="auto-hero-title-row">
+                                  <span className="auto-hero-title">Git Ops</span>
+                                  <span className="auto-hero-price">{overallOrb} {overallStatus}</span>
+                                </div>
+                                <div className="auto-hero-meta-row">
+                                  <span className="auto-status-pill is-live">
+                                    {gitRepos.length} Public Repos
+                                  </span>
+                                  <span className="muted" style={{ fontSize: 12 }}>
+                                    ★ {totalStars}
+                                  </span>
+                                </div>
+                              </div>
+                              <span className="auto-hero-chevron" aria-hidden="true">›</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              className="auto-vehicle-hero-tile"
+                              data-testid="app-foundry-tile-pocket-radar"
+                              onClick={() => setAppFoundrySubApp("pocket-radar")}
+                            >
+                              <div className="auto-hero-icon" aria-hidden="true">📡</div>
+                              <div className="auto-hero-body">
+                                <div className="auto-hero-title-row">
+                                  <span className="auto-hero-title">Pocket Radar</span>
+                                  <span className="auto-status-pill is-live">LIVE</span>
+                                </div>
+                                <div className="auto-hero-meta-row">
+                                  <span className="muted" style={{ fontSize: 12 }}>
+                                    Cloudflare Workers · Durable Objects PWA
+                                  </span>
+                                </div>
+                              </div>
+                              <span className="auto-hero-chevron" aria-hidden="true">›</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              className="auto-vehicle-hero-tile"
+                              data-testid="app-foundry-tile-fleet-studio"
+                              onClick={() => setAppFoundrySubApp("fleet-studio")}
+                            >
+                              <div className="auto-hero-icon" aria-hidden="true">🎛️</div>
+                              <div className="auto-hero-body">
+                                <div className="auto-hero-title-row">
+                                  <span className="auto-hero-title">Fleet Studio</span>
+                                  <span className="auto-status-pill is-live">LIVE</span>
+                                </div>
+                                <div className="auto-hero-meta-row">
+                                  <span className="muted" style={{ fontSize: 12 }}>
+                                    Edge Site Editor · Spend Caps & Rollback
+                                  </span>
+                                </div>
+                              </div>
+                              <span className="auto-hero-chevron" aria-hidden="true">›</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     {selectedFactory.slug === "contract-ops" && (() => {
                       const coAllCards = selectedFactory.paste_cards ?? [];
@@ -1747,7 +2017,6 @@ export function App() {
                       };
                       const sentDoneDeals = coAllCards.filter(isSentDoneCard);
                       const sentDoneIds = new Set(sentDoneDeals.map((c) => c.id));
-                      const wave = selectedFactory.dispatch_wave;
                       const { dealReplies: rawDeals, portalAssists: rawPortals } = partitionContractOpsCards(
                         coAllCards
                       );
@@ -1756,13 +2025,6 @@ export function App() {
                       const deckCards = sortPocketRadarDeck([...dealReplies, ...portalAssists]).slice(0, 50);
                       const { emailLeads, contractLeads, w2Leads } =
                         partitionStructuredDeck(deckCards);
-                      const emailDeckCount = emailLeads.length;
-                      const portalDeckCount = contractLeads.length + w2Leads.length;
-                      const qualified75Count = [
-                        ...emailLeads,
-                        ...contractLeads,
-                        ...w2Leads,
-                      ].filter((c) => resolveScoreTier(c) === "QUALIFIED_75_PLUS").length;
                       const firstActiveCard = emailLeads[0] ?? contractLeads[0] ?? w2Leads[0] ?? null;
                       const resolvedExpandedDealId =
                         expandedDealCardId === undefined
@@ -1773,137 +2035,284 @@ export function App() {
                           ? null
                           : firstActiveCard?.id ?? null;
                       const funnel = state?.snapshot.contract_ops_funnel;
-                      const statusStrip = computeContractOpsStatusStrip(funnel, wave, dealReplies);
-                      const quarantinedCount = getQuarantinedCount(funnel);
-                      const scanTrigger = findActiveTrigger(triggers, "scan_contract_ops");
-                      const emailTrigger = findActiveTrigger(triggers, "check_email");
-                      const isScanBusy = busyId === "trigger:scan_contract_ops";
-                      const isEmailBusy = busyId === "trigger:check_email";
-                      const activeFunnelExplain = selectedFunnelPill
-                        ? getFunnelPillExplanation(selectedFunnelPill, funnel)
-                        : null;
+                      const execBoard = resolveExecTelemetryBoard({
+                        funnel,
+                        deckCards,
+                        sentDoneDeals,
+                        resolveTier: resolveCardCompTier,
+                        snapshotGeneratedAt: state?.snapshot.generated_at,
+                      });
+
+                      type GlanceMetricKey = "next" | "wait" | "followups" | "done" | "hot" | "filtered";
+                      const formatCardItem = (c: PasteCard): string => {
+                        const co = (c.company || "").trim();
+                        const title = (c.role || c.title || "Opportunity").trim();
+                        const next = (c.next_action || "").trim();
+                        const label = co && !title.toLowerCase().includes(co.toLowerCase()) ? `${co} — ${title}` : title;
+                        return next ? `${label} (${next})` : label;
+                      };
+                      const renderGlanceScorecard = (opts: {
+                        scope: "hub" | "tier";
+                        activeMetric: GlanceMetricKey | null;
+                        onSelect: (m: GlanceMetricKey | null) => void;
+                        counts: {
+                          next: number;
+                          wait: number;
+                          followups: number;
+                          done: number;
+                          hot: number;
+                          filtered: number;
+                        };
+                        scopedActiveCards: PasteCard[];
+                        scopedSentDone: PasteCard[];
+                      }) => {
+                        const { scope, activeMetric, onSelect, counts, scopedActiveCards, scopedSentDone } = opts;
+                        const prefix = scope === "hub" ? "exec" : "tier-exec";
+                        const nextCards = scopedActiveCards.filter((c) => resolveCardTurnState(c) === "NEXT");
+                        const waitCards = scopedSentDone.filter(
+                          (c) => resolveCardTurnState(c) === "WAIT" && !c.is_done && !c.sent_at
+                        );
+                        const followupCards = scopedSentDone.filter((c) =>
+                          String(c.status || "").toUpperCase().includes("FOLLOW")
+                        );
+                        const doneCards = scopedSentDone.filter((c) =>
+                          Boolean(c.is_done || c.sent_at || String(c.status || "").toUpperCase() === "SENT_ACKED")
+                        );
+                        const hotCards = scopedActiveCards.filter((c) => {
+                          const wf = resolveCardWorkflowType(c);
+                          return wf === "EMAIL_REPLY" || String(c.status || "").toUpperCase().includes("HOT");
+                        });
+                        const tiles: Array<{
+                          key: GlanceMetricKey;
+                          label: string;
+                          count: number;
+                          hot?: boolean;
+                          title: string;
+                          desc: string;
+                          items: string[];
+                        }> = [
+                          {
+                            key: "next",
+                            label: "Your Turn",
+                            count: counts.next,
+                            title: "Your Turn (NEXT)",
+                            desc: "Active opportunities waiting on your reply or application step.",
+                            items: nextCards.slice(0, 4).map(formatCardItem),
+                          },
+                          {
+                            key: "wait",
+                            label: "Waiting",
+                            count: counts.wait,
+                            title: "Waiting (WAIT)",
+                            desc: "Outreach sent and waiting on a recruiter or hiring manager reply.",
+                            items: waitCards.slice(0, 4).map(formatCardItem),
+                          },
+                          {
+                            key: "followups",
+                            label: "Follow-Ups",
+                            count: counts.followups,
+                            title: "Follow-Ups Sent",
+                            desc: "Scheduled or completed follow-up nudges sent on open threads.",
+                            items: followupCards.slice(0, 4).map(formatCardItem),
+                          },
+                          {
+                            key: "done",
+                            label: "Closed",
+                            count: counts.done,
+                            title: "Closed / Done",
+                            desc: "Submitted, replied, or closed-out items cleared from your active queue.",
+                            items: doneCards.slice(0, 4).map(formatCardItem),
+                          },
+                          {
+                            key: "hot",
+                            label: "Hot Replies",
+                            count: counts.hot,
+                            hot: true,
+                            title: "Hot Replies",
+                            desc: "Inbound email replies or high-signal recruiter responses ready for action.",
+                            items: hotCards.slice(0, 4).map(formatCardItem),
+                          },
+                          {
+                            key: "filtered",
+                            label: "Filtered",
+                            count: counts.filtered,
+                            title: "Filtered / Held",
+                            desc: "Leads held below the dispatch quality floor or rate threshold.",
+                            items: [],
+                          },
+                        ];
+                        const selectedTile = activeMetric ? tiles.find((t) => t.key === activeMetric) : null;
+                        return (
+                          <>
+                            <div className="co-exec-scorecard" data-testid={`co-${prefix}-scorecard`}>
+                              {tiles.map((t) => {
+                                const isSel = activeMetric === t.key;
+                                return (
+                                  <button
+                                    key={t.key}
+                                    type="button"
+                                    aria-pressed={isSel}
+                                    className={`co-funnel-cell${t.hot ? " is-hot" : ""}${isSel ? " is-selected" : ""}`}
+                                    data-testid={`${prefix}-cell-${t.key}`}
+                                    onClick={() => onSelect(isSel ? null : t.key)}
+                                  >
+                                    <span className="co-funnel-num">{t.count}</span>
+                                    <span className="co-funnel-lbl">{t.label}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            {selectedTile && (
+                              <div className="co-funnel-explain" data-testid={`${prefix}-explain-${selectedTile.key}`}>
+                                <div className="co-funnel-explain-title">
+                                  {selectedTile.title} · {selectedTile.count}
+                                </div>
+                                <div className="co-funnel-explain-desc">{selectedTile.desc}</div>
+                                {selectedTile.items.length > 0 && (
+                                  <ul className="co-funnel-explain-list">
+                                    {selectedTile.items.map((item, idx) => (
+                                      <li key={idx}>{item}</li>
+                                    ))}
+                                  </ul>
+                                )}
+                              </div>
+                            )}
+                          </>
+                        );
+                      };
 
                       return (
                         <div className="co-shell" data-testid="contract-ops-view">
-                          {/* Clean Single Collapsible Contract Ops Bar (Collapsed by Default) */}
-                          <div className="co-drawer" data-testid="co-collapsible-bar">
-                            <div className="co-drawer-header">
-                              <button
-                                type="button"
-                                className="co-drawer-toggle"
-                                aria-expanded={coDrawerOpen}
-                                data-testid="co-drawer-toggle"
-                                onClick={() => setCoDrawerOpen((prev) => !prev)}
-                              >
-                                <div className="co-drawer-title-row">
-                                  <span className="co-drawer-title">Contract Ops</span>
-                                  <span className="co-drawer-pills" data-testid="co-header-counts">
-                                    {qualified75Count} Qualified · {emailDeckCount} ✉️ · {portalDeckCount} 🖥️
+                          {!coTierSlug ? (
+                            <>
+                              {/* Collapsible Contract Ops · At a Glance Hub Tray */}
+                              <div className="co-exec-board" data-testid="co-exec-board">
+                                <button
+                                  type="button"
+                                  className="co-glance-toggle"
+                                  aria-expanded={coHubGlanceOpen}
+                                  data-testid="co-hub-glance-toggle"
+                                  onClick={() => setCoHubGlanceOpen((v) => !v)}
+                                >
+                                  <span className="co-glance-title">Contract Ops · At a Glance</span>
+                                  <span className="co-glance-right">
+                                    <span className="co-glance-summary-badge" data-testid="co-hub-glance-badge">
+                                      {execBoard.awaitingYouNext} NEXT · {execBoard.dailyCapUsed}/{execBoard.dailyCapLimit} Sent
+                                    </span>
+                                    <span className="co-glance-chevron" aria-hidden="true">
+                                      {coHubGlanceOpen ? "▾" : "▸"}
+                                    </span>
                                   </span>
-                                </div>
-                                <span className="co-drawer-chevron" aria-hidden="true">
-                                  {coDrawerOpen ? "▾" : "▸"}
-                                </span>
-                              </button>
-                            </div>
+                                </button>
 
-                            {coDrawerOpen && (
-                              <div className="co-drawer-body" data-testid="co-drawer-body">
-                                <div className="co-drawer-actions">
-                                  <button
-                                    type="button"
-                                    data-testid="trigger-scan_contract_ops"
-                                    disabled={isScanBusy || Boolean(scanTrigger)}
-                                    className="co-action-card"
-                                    onClick={() => void handleTrigger("scan_contract_ops")}
-                                  >
-                                    <span className="co-action-title">
-                                      {scanTrigger
-                                        ? scanTrigger.status === "running"
-                                          ? "Scanning Leads…"
-                                          : "Scan Queued…"
-                                        : "Scan for New Leads"}
-                                    </span>
-                                    <span className="co-action-sub">
-                                      Runs live search for new direct-email &amp; portal leads
-                                    </span>
-                                  </button>
+                                {coHubGlanceOpen && (
+                                  <div className="co-exec-body" data-testid="co-hub-glance-body">
+                                    <div className="co-exec-wave-strip" data-testid="co-exec-wave-strip">
+                                      <span>Last Run: {execBoard.lastWaveAt}</span>
+                                      <span aria-hidden="true">·</span>
+                                      <span>Next: {execBoard.nextWaveAt}</span>
+                                      <span aria-hidden="true">·</span>
+                                      <span>
+                                        Daily Cap: {execBoard.dailyCapUsed}/{execBoard.dailyCapLimit}
+                                      </span>
+                                    </div>
 
-                                  <button
-                                    type="button"
-                                    data-testid="trigger-check_email"
-                                    disabled={isEmailBusy || Boolean(emailTrigger)}
-                                    className="co-action-card"
-                                    onClick={() => void handleTrigger("check_email")}
-                                  >
-                                    <span className="co-action-title">
-                                      {emailTrigger
-                                        ? emailTrigger.status === "running"
-                                          ? "Checking Inbox…"
-                                          : "Check Queued…"
-                                        : "Check Inbox"}
-                                    </span>
-                                    <span className="co-action-sub">
-                                      Sweeps email now for new replies
-                                    </span>
-                                  </button>
-                                </div>
+                                    <div className="co-exec-tier-strip" data-testid="co-exec-tier-strip">
+                                      <span className="co-exec-tier-pill">
+                                        $150+: {execBoard.tierCounts.T4_150_PLUS}
+                                      </span>
+                                      <span className="co-exec-tier-pill">
+                                        $115–149: {execBoard.tierCounts.T3_115_149}
+                                      </span>
+                                      <span className="co-exec-tier-pill">
+                                        $90–114: {execBoard.tierCounts.T2_90_114}
+                                      </span>
+                                      <span className="co-exec-tier-pill">
+                                        $75–89: {execBoard.tierCounts.T1_75_89}
+                                      </span>
+                                    </div>
 
-                                <div className="co-funnel-grid" data-testid="co-funnel-breakdown">
-                                  {(
-                                    [
-                                      { id: "scraped" as const, num: getFunnelStageCount(funnel, "scraped"), label: "Scraped", hot: false },
-                                      { id: "quarantined" as const, num: quarantinedCount, label: "Quarantined <75", hot: false },
-                                      { id: "qualified" as const, num: getFunnelStageCount(funnel, "qualified"), label: "Qualified 75+", hot: false },
-                                      { id: "emailed" as const, num: getFunnelStageCount(funnel, "emailed"), label: "Emailed", hot: false },
-                                      { id: "hot_replies" as const, num: getFunnelStageCount(funnel, "hot_replies"), label: "Hot Replies", hot: true },
-                                      { id: "sent_today" as const, num: statusStrip.sentToday, label: "Sent Today", hot: false },
-                                    ]
-                                  ).map((pill) => {
-                                    const isPillOpen = selectedFunnelPill === pill.id;
-                                    return (
-                                      <button
-                                        key={pill.id}
-                                        type="button"
-                                        role="button"
-                                        aria-expanded={isPillOpen}
-                                        data-testid={`funnel-pill-${pill.id}`}
-                                        className={`co-funnel-cell${pill.hot ? " is-hot" : ""}${isPillOpen ? " is-selected" : ""}`}
-                                        onClick={() =>
-                                          setSelectedFunnelPill((prev) => (prev === pill.id ? null : pill.id))
-                                        }
-                                      >
-                                        <span className="co-funnel-num">{pill.num}</span>
-                                        <span className="co-funnel-lbl">{pill.label}</span>
-                                      </button>
-                                    );
-                                  })}
-                                </div>
+                                    {renderGlanceScorecard({
+                                      scope: "hub",
+                                      activeMetric: coHubMetric,
+                                      onSelect: setCoHubMetric,
+                                      counts: {
+                                        next: execBoard.awaitingYouNext,
+                                        wait: execBoard.awaitingReplyWait,
+                                        followups: execBoard.followUpsSent,
+                                        done: execBoard.closedDone,
+                                        hot: execBoard.hotReplies,
+                                        filtered: execBoard.filteredHeld,
+                                      },
+                                      scopedActiveCards: deckCards,
+                                      scopedSentDone: sentDoneDeals,
+                                    })}
 
-                                {activeFunnelExplain && (
-                                  <div className="co-funnel-explain" data-testid="co-funnel-explain">
-                                    <div className="co-funnel-explain-title">{activeFunnelExplain.title}</div>
-                                    <div className="co-funnel-explain-desc">
-                                      {activeFunnelExplain.description} ·{" "}
-                                      <span className="co-funnel-explain-ts">{activeFunnelExplain.timestampLabel}</span>
+                                    <div className="co-exec-recent" data-testid="co-exec-recent-runs">
+                                      {execBoard.recentRuns.map((line, i) => (
+                                        <div key={i} className="co-exec-recent-line">
+                                          {line}
+                                        </div>
+                                      ))}
                                     </div>
                                   </div>
                                 )}
                               </div>
-                            )}
-                          </div>
 
-                          {/* Strict 3-Zone Single-Scroll Living Contact Deck */}
-                          <div className="field-ops-list" data-testid="co-deals-deck">
-                            {deckCards.length === 0 ? (
-                              <div className="item-box co-card co-empty" data-testid="co-deals-empty">
-                                <strong>No active leads right now</strong>
-                                <span className="muted" style={{ fontSize: 13 }}>
-                                  Expand Contract Ops above to scan for new leads or check inbox.
-                                </span>
+                              <div className="co-tier-list" data-testid="co-tier-hub">
+                                {CO_TIER_META.map((tier) => {
+                                  const tierActive = deckCards.filter((c) => resolveCardCompTier(c) === tier.key);
+                                  const tierNextCount = tierActive.filter((c) => resolveCardTurnState(c) === "NEXT").length;
+                                  const tierEmailCount = tierActive.filter((c) => {
+                                    const wf = resolveCardWorkflowType(c);
+                                    return wf === "EMAIL_REPLY" || wf === "EMAIL_OUTREACH";
+                                  }).length;
+                                  const tierPortalCount = tierActive.length - tierEmailCount;
+                                  return (
+                                    <button
+                                      key={tier.key}
+                                      type="button"
+                                      className={`co-tier-card ${tier.cls}`}
+                                      data-testid={`co-tier-tile-${tier.key}`}
+                                      onClick={() => {
+                                        setWaitingDoneOpen(false);
+                                        setCoTierSlug(tier.key);
+                                      }}
+                                    >
+                                      <div className="co-tier-icon" aria-hidden="true">
+                                        {tier.icon}
+                                      </div>
+                                      <div className="co-tier-body">
+                                        <div className="co-tier-title">
+                                          {tier.range} · {tier.title}
+                                        </div>
+                                        <div className="co-tier-meta">
+                                          <span className="co-tier-pill is-next">{tierNextCount} NEXT</span>
+                                          <span className="co-tier-pill">{tierActive.length} Active</span>
+                                          <span>
+                                            {tierEmailCount} ✉️ · {tierPortalCount} 🖥️
+                                          </span>
+                                        </div>
+                                      </div>
+                                      <span className="auto-hero-chevron" aria-hidden="true">
+                                        ›
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                                <div className="studio-bridge-row">
+                                  <span
+                                    className={`freshness-pill ${freshness.stale ? "is-stale" : ""}`}
+                                    data-testid="co-mac-bridge"
+                                  >
+                                    Mac bridge: {freshness.label}
+                                  </span>
+                                </div>
                               </div>
-                            ) : (
-                              (() => {
+                            </>
+                          ) : (
+                            <div className="field-ops-list" data-testid="co-deals-deck">
+                              {(() => {
                                 const renderActiveDeckCard = (card: PasteCard) => {
                                   const tone = resolveDealBadgeTone(card.status);
                                   const isLowStale = isLowOrStaleCard(card);
@@ -2407,142 +2816,263 @@ export function App() {
                                   );
                                 };
 
-                                return !coTierSlug ? (
-                                  <div className="co-tier-list" data-testid="co-tier-hub">
-                                    {CO_TIER_META.map((tier) => {
-                                      const tierActive = deckCards.filter((c) => resolveCardCompTier(c) === tier.key);
-                                      const tierNextCount = tierActive.filter((c) => resolveCardTurnState(c) === "NEXT").length;
-                                      const tierEmailCount = tierActive.filter((c) => {
-                                        const wf = resolveCardWorkflowType(c);
-                                        return wf === "EMAIL_REPLY" || wf === "EMAIL_OUTREACH";
-                                      }).length;
-                                      const tierPortalCount = tierActive.length - tierEmailCount;
-                                      return (
+                                return (() => {
+                                  const tierMeta = CO_TIER_META.find((t) => t.key === coTierSlug);
+                                  const tierDeckCards = deckCards.filter((c) => resolveCardCompTier(c) === coTierSlug);
+                                  const tierEmailLeads = tierDeckCards.filter((c) => {
+                                    const wf = resolveCardWorkflowType(c);
+                                    return wf === "EMAIL_REPLY" || wf === "EMAIL_OUTREACH";
+                                  });
+                                  const tierPortalLeads = tierDeckCards.filter((c) => {
+                                    const wf = resolveCardWorkflowType(c);
+                                    return wf !== "EMAIL_REPLY" && wf !== "EMAIL_OUTREACH";
+                                  });
+                                  const tierWaitingDone = sentDoneDeals.filter(
+                                    (c) => resolveCardCompTier(c) === coTierSlug
+                                  );
+
+                                  const isEmailAccordionOpen =
+                                    tierEmailOpen[coTierSlug] ?? tierEmailLeads.length > 0;
+                                  const isPortalAccordionOpen =
+                                    tierPortalOpen[coTierSlug] ??
+                                    (tierEmailLeads.length === 0 || tierPortalLeads.length > 0);
+
+                                  const scanTrigger = findActiveTrigger(
+                                    triggers,
+                                    "scan_contract_ops",
+                                    "contract-ops",
+                                    coTierSlug
+                                  );
+                                  const emailTrigger = findActiveTrigger(triggers, "check_email", "contract-ops");
+                                  const isScanBusy = busyId === `trigger:scan_contract_ops:${coTierSlug}`;
+                                  const isEmailBusy = busyId === `trigger:check_email:${coTierSlug}`;
+
+                                  const latestTierTrigger = triggers.find(
+                                    (t) =>
+                                      (t.command === "scan_contract_ops" &&
+                                        String(t.comp_tier || "") === coTierSlug) ||
+                                      (t.command === "check_email" &&
+                                        String(t.comp_tier || "") === coTierSlug)
+                                  );
+
+                                  let receiptText = "";
+                                  let receiptState: "running" | "done" | "failed" | "" = "";
+                                  if (scanTrigger || isScanBusy) {
+                                    receiptState = "running";
+                                    receiptText = `Scanning ${tierMeta?.range || coTierSlug}…`;
+                                  } else if (emailTrigger || isEmailBusy) {
+                                    receiptState = "running";
+                                    receiptText = "Checking Inbox…";
+                                  } else if (latestTierTrigger?.status === "completed") {
+                                    receiptState = "done";
+                                    receiptText = latestTierTrigger.result_summary
+                                      ? `✓ ${latestTierTrigger.result_summary}`
+                                      : `✓ Scan complete · 0 new leads in ${tierMeta?.range || coTierSlug}`;
+                                  } else if (latestTierTrigger?.status === "failed") {
+                                    receiptState = "failed";
+                                    receiptText = latestTierTrigger.result_summary
+                                      ? `⚠ ${latestTierTrigger.result_summary}`
+                                      : "⚠ Scan failed — tap to retry";
+                                  }
+
+                                  const isTierGlanceOpen = coTierGlanceOpen[coTierSlug] ?? false;
+                                  const tierBoard = resolveExecTelemetryBoard({
+                                    funnel: undefined,
+                                    deckCards: tierDeckCards,
+                                    sentDoneDeals: tierWaitingDone,
+                                    resolveTier: resolveCardCompTier,
+                                    snapshotGeneratedAt: state?.snapshot.generated_at,
+                                  });
+                                  const latestTierScanTs = (() => {
+                                    const ts = latestTierTrigger?.requested_at || state?.snapshot.generated_at || "";
+                                    const d = ts ? new Date(ts) : null;
+                                    if (!d || Number.isNaN(d.getTime())) return execBoard.lastWaveAt;
+                                    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+                                  })();
+                                  const tierRecentLines = [
+                                    ...(latestTierTrigger?.result_summary
+                                      ? [`${latestTierScanTs} · ${latestTierTrigger.result_summary}`]
+                                      : []),
+                                    `${latestTierScanTs} · ${tierDeckCards.length} active (${tierEmailLeads.length} email · ${tierPortalLeads.length} portal)`,
+                                  ].slice(0, 3);
+
+                                  return (
+                                    <>
+                                      <div className="co-exec-board" data-testid="co-tier-glance-tray">
                                         <button
-                                          key={tier.key}
                                           type="button"
-                                          className={`co-tier-card ${tier.cls}`}
-                                          data-testid={`co-tier-tile-${tier.key}`}
-                                          onClick={() => {
-                                            setCoSubFilter("ALL");
-                                            setCoTierSlug(tier.key);
-                                          }}
+                                          className="co-glance-toggle"
+                                          aria-expanded={isTierGlanceOpen}
+                                          data-testid="co-tier-glance-toggle"
+                                          onClick={() =>
+                                            setCoTierGlanceOpen((prev) => ({
+                                              ...prev,
+                                              [coTierSlug]: !isTierGlanceOpen,
+                                            }))
+                                          }
                                         >
-                                          <div className="co-tier-icon" aria-hidden="true">
-                                            {tier.icon}
-                                          </div>
-                                          <div className="co-tier-body">
-                                            <div className="co-tier-title">
-                                              {tier.range} · {tier.title}
-                                            </div>
-                                            <div className="co-tier-meta">
-                                              <span className="co-tier-pill is-next">{tierNextCount} NEXT</span>
-                                              <span className="co-tier-pill">{tierActive.length} Active</span>
-                                              <span>
-                                                {tierEmailCount} ✉️ · {tierPortalCount} 🖥️
-                                              </span>
-                                            </div>
-                                          </div>
-                                          <span className="auto-hero-chevron" aria-hidden="true">
-                                            ›
+                                          <span className="co-glance-title">
+                                            At a Glance · {tierMeta?.range || coTierSlug}
+                                          </span>
+                                          <span className="co-glance-right">
+                                            <span className="co-glance-summary-badge" data-testid="co-tier-glance-badge">
+                                              Last Scan: {latestTierScanTs}
+                                            </span>
+                                            <span className="co-glance-chevron" aria-hidden="true">
+                                              {isTierGlanceOpen ? "▾" : "▸"}
+                                            </span>
                                           </span>
                                         </button>
-                                      );
-                                    })}
-                                    <div className="studio-bridge-row">
-                                      <span
-                                        className={`freshness-pill ${freshness.stale ? "is-stale" : ""}`}
-                                        data-testid="co-mac-bridge"
-                                      >
-                                        Mac bridge: {freshness.label}
-                                      </span>
-                                    </div>
-                                  </div>
-                                ) : (
-                                  (() => {
-                                    const tierDeckCards = deckCards.filter((c) => resolveCardCompTier(c) === coTierSlug);
-                                    const filterMatches = (c: PasteCard): boolean => {
-                                      const wf = resolveCardWorkflowType(c);
-                                      const isEm = wf === "EMAIL_REPLY" || wf === "EMAIL_OUTREACH";
-                                      if (coSubFilter === "EMAIL") return isEm;
-                                      if (coSubFilter === "PORTAL") return !isEm;
-                                      if (coSubFilter === "NEXT") return resolveCardTurnState(c) === "NEXT";
-                                      return true;
-                                    };
-                                    const tierEmailLeads = tierDeckCards.filter((c) => {
-                                      const wf = resolveCardWorkflowType(c);
-                                      return (wf === "EMAIL_REPLY" || wf === "EMAIL_OUTREACH") && filterMatches(c);
-                                    });
-                                    const tierPortalLeads = tierDeckCards.filter((c) => {
-                                      const wf = resolveCardWorkflowType(c);
-                                      return wf !== "EMAIL_REPLY" && wf !== "EMAIL_OUTREACH" && filterMatches(c);
-                                    });
-                                    return (
-                                      <>
-                                        <div className="co-subfilter-row" data-testid="co-tier-subfilters">
-                                          {(
-                                            [
-                                              { id: "ALL" as const, label: "All" },
-                                              { id: "EMAIL" as const, label: "Email" },
-                                              { id: "PORTAL" as const, label: "Portal" },
-                                              { id: "NEXT" as const, label: "NEXT" },
-                                            ]
-                                          ).map((f) => (
-                                            <button
-                                              key={f.id}
-                                              type="button"
-                                              className={`co-subfilter-pill${coSubFilter === f.id ? " is-active" : ""}`}
-                                              data-testid={`co-subfilter-${f.id.toLowerCase()}`}
-                                              onClick={() => setCoSubFilter(f.id)}
-                                            >
-                                              {f.label}
-                                            </button>
+
+                                        <div className="co-tier-actions-row" data-testid="co-tier-actions">
+                                          <button
+                                            type="button"
+                                            className="co-tier-action-pill"
+                                            data-testid="trigger-scan_tier"
+                                            disabled={isScanBusy || Boolean(scanTrigger)}
+                                            onClick={() =>
+                                              void handleTrigger("scan_contract_ops", "contract-ops", coTierSlug)
+                                            }
+                                          >
+                                            {scanTrigger || isScanBusy ? "Scanning Tier…" : "Scan Tier"}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="co-tier-action-pill"
+                                            data-testid="trigger-check_email"
+                                            disabled={isEmailBusy || Boolean(emailTrigger)}
+                                            onClick={() =>
+                                              void handleTrigger("check_email", "contract-ops", coTierSlug)
+                                            }
+                                          >
+                                            {emailTrigger || isEmailBusy ? "Checking Inbox…" : "Check Inbox"}
+                                          </button>
+                                        </div>
+
+                                        {receiptText && (
+                                          <div
+                                            className={`co-tier-receipt ${
+                                              receiptState === "done"
+                                                ? "is-done"
+                                                : receiptState === "failed"
+                                                ? "is-failed"
+                                                : "is-running"
+                                            }`}
+                                            data-testid="co-tier-run-receipt"
+                                          >
+                                            {receiptState === "running" && (
+                                              <span className="co-hourglass-spin" aria-hidden="true">
+                                                ⏳
+                                              </span>
+                                            )}
+                                            <span>{receiptText}</span>
+                                          </div>
+                                        )}
+
+                                        {isTierGlanceOpen && (
+                                          <div className="co-exec-body" data-testid="co-tier-glance-body">
+                                            {renderGlanceScorecard({
+                                              scope: "tier",
+                                              activeMetric: coTierMetric,
+                                              onSelect: setCoTierMetric,
+                                              counts: {
+                                                next: tierBoard.awaitingYouNext,
+                                                wait: tierBoard.awaitingReplyWait,
+                                                followups: tierBoard.followUpsSent,
+                                                done: tierBoard.closedDone,
+                                                hot: tierDeckCards.filter(
+                                                  (c) =>
+                                                    resolveCardWorkflowType(c) === "EMAIL_REPLY" ||
+                                                    String(c.status || "").toUpperCase().includes("HOT")
+                                                ).length,
+                                                filtered: 0,
+                                              },
+                                              scopedActiveCards: tierDeckCards,
+                                              scopedSentDone: tierWaitingDone,
+                                            })}
+                                            <div className="co-exec-recent" data-testid="co-tier-recent-runs">
+                                              {tierRecentLines.map((line, i) => (
+                                                <div key={i} className="co-exec-recent-line">
+                                                  {line}
+                                                </div>
+                                              ))}
+                                            </div>
+                                          </div>
+                                        )}
+                                      </div>
+
+                                      <div className="co-zone-accordion">
+                                        <button
+                                          type="button"
+                                          className="co-track-accordion-btn"
+                                          aria-expanded={isEmailAccordionOpen}
+                                          data-testid="zone-label-email"
+                                          onClick={() =>
+                                            setTierEmailOpen((prev) => ({
+                                              ...prev,
+                                              [coTierSlug]: !isEmailAccordionOpen,
+                                            }))
+                                          }
+                                        >
+                                          <span>EMAIL LEADS ({tierEmailLeads.length})</span>
+                                          <span aria-hidden="true">{isEmailAccordionOpen ? "▾" : "▸"}</span>
+                                        </button>
+                                        {isEmailAccordionOpen &&
+                                          (tierEmailLeads.length === 0 ? (
+                                            <div className="co-caught-up-banner" data-testid="email-caught-up">
+                                              All Caught Up · 0 Replies Owed
+                                            </div>
+                                          ) : (
+                                            tierEmailLeads.map(renderActiveDeckCard)
                                           ))}
-                                        </div>
+                                      </div>
 
-                                        <div className="co-zone-label" data-testid="zone-label-email">
-                                          EMAIL LEADS ({tierEmailLeads.length})
-                                        </div>
-                                        {tierEmailLeads.length === 0 ? (
-                                          <div className="co-caught-up-banner" data-testid="email-caught-up">
-                                            All Caught Up · 0 Replies Owed
-                                          </div>
-                                        ) : (
-                                          tierEmailLeads.map(renderActiveDeckCard)
-                                        )}
+                                      <hr className="co-powder-blue-divider" data-testid="powder-blue-divider" />
 
-                                        <hr className="co-powder-blue-divider" data-testid="powder-blue-divider" />
+                                      <div className="co-zone-accordion">
+                                        <button
+                                          type="button"
+                                          className="co-track-accordion-btn"
+                                          aria-expanded={isPortalAccordionOpen}
+                                          data-testid="zone-label-portal"
+                                          onClick={() =>
+                                            setTierPortalOpen((prev) => ({
+                                              ...prev,
+                                              [coTierSlug]: !isPortalAccordionOpen,
+                                            }))
+                                          }
+                                        >
+                                          <span>PORTAL LEADS ({tierPortalLeads.length})</span>
+                                          <span aria-hidden="true">{isPortalAccordionOpen ? "▾" : "▸"}</span>
+                                        </button>
+                                        {isPortalAccordionOpen &&
+                                          (tierPortalLeads.length === 0 ? (
+                                            <div className="muted" style={{ fontSize: 12, padding: "4px 2px 8px" }}>
+                                              No portal leads in this tier.
+                                            </div>
+                                          ) : (
+                                            tierPortalLeads.map(renderActiveDeckCard)
+                                          ))}
+                                      </div>
 
-                                        <div className="co-zone-label" data-testid="zone-label-portal">
-                                          PORTAL LEADS ({tierPortalLeads.length})
-                                        </div>
-                                        {tierPortalLeads.length === 0 ? (
-                                          <div className="muted" style={{ fontSize: 12, padding: "4px 2px 8px" }}>
-                                            No portal leads in this tier filter.
-                                          </div>
-                                        ) : (
-                                          tierPortalLeads.map(renderActiveDeckCard)
-                                        )}
-                                      </>
-                                    );
-                                  })()
-                                );
-                              })()
-                            )}
-
-                            {sentDoneDeals.length > 0 && (
-                              <div className="co-done-section" data-testid="co-done-deck">
-                                <button
-                                  type="button"
-                                  className="co-track-accordion-btn is-muted"
-                                  aria-expanded={waitingDoneOpen}
-                                  data-testid="zone-label-done"
-                                  onClick={() => setWaitingDoneOpen((prev) => !prev)}
-                                >
-                                  <span>Waiting / Done ({sentDoneDeals.length})</span>
-                                  <span aria-hidden="true">{waitingDoneOpen ? "▾" : "▸"}</span>
-                                </button>
-                                {waitingDoneOpen && sentDoneDeals.map((card) => {
+                                      <div className="co-done-section" data-testid="co-done-deck">
+                                        <button
+                                          type="button"
+                                          className="co-track-accordion-btn is-muted"
+                                          aria-expanded={waitingDoneOpen}
+                                          data-testid="zone-label-done"
+                                          onClick={() => setWaitingDoneOpen((prev) => !prev)}
+                                        >
+                                          <span>WAITING / DONE ({tierWaitingDone.length})</span>
+                                          <span aria-hidden="true">{waitingDoneOpen ? "▾" : "▸"}</span>
+                                        </button>
+                                        {waitingDoneOpen &&
+                                          (tierWaitingDone.length === 0 ? (
+                                            <div className="muted" style={{ fontSize: 12, padding: "4px 2px 8px" }}>
+                                              No waiting or completed deals in this tier.
+                                            </div>
+                                          ) : (
+                                            tierWaitingDone.map((card) => {
                                   const outboxEv = state?.deal_reply_events?.[card.id];
                                   const sentAtIso = card.sent_at || (outboxEv?.status === "sent" ? outboxEv.sent_at : undefined);
                                   const sentHHMM = formatSentTimeHHMM(sentAtIso);
@@ -2758,10 +3288,14 @@ export function App() {
                                       )}
                                     </div>
                                   );
-                                })}
+                                })))}
                               </div>
-                            )}
-                          </div>
+                            </>
+                          );
+                        })();
+                      })()}
+                            </div>
+                          )}
                         </div>
                       );
                     })()}
@@ -3421,7 +3955,7 @@ export function App() {
                       );
                     })()}
 
-                    {selectedFactory.slug !== "contract-ops" && selectedFactory.slug !== "studio" && selectedFactory.slug !== "auto-sales" && (
+                    {selectedFactory.slug !== "contract-ops" && selectedFactory.slug !== "studio" && selectedFactory.slug !== "auto-sales" && selectedFactory.slug !== "app-foundry" && (
                       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                         <div className="section-label" style={{ margin: 0 }}>
                           Factory News Feed ({selectedFactory.news.length} stories · tap to drill down)

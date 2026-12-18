@@ -78,6 +78,16 @@ describe("Remote Triggers Validation & Outbox Queue", () => {
     expect(findActiveTrigger(store.list(), "run_rounds")).toBeUndefined();
   });
 
+  it("supports terminal failed trigger status and STALE_TRIGGER_MS 90s guard", async () => {
+    const { VALID_TRIGGER_STATUSES, STALE_TRIGGER_MS } = await import("../shared/triggers");
+    expect(VALID_TRIGGER_STATUSES).toContain("failed");
+    expect(STALE_TRIGGER_MS).toBe(90_000);
+    expect(isTriggerActive({ status: "failed" })).toBe(false);
+    expect(isTriggerActive({ status: "completed" })).toBe(false);
+    expect(isTriggerActive({ status: "running" })).toBe(true);
+    expect(isTriggerActive({ status: "queued" })).toBe(true);
+  });
+
   it("validates contract_ops_dispatch_live trigger and Mark Applied pill status", () => {
     expect(
       validateTriggerInput({
@@ -90,5 +100,43 @@ describe("Remote Triggers Validation & Outbox Queue", () => {
       factory: "contract-ops",
     });
     expect(statusForChoice("Mark Applied")).toBe("applied");
+  });
+
+  it("validates comp_tier on scan_contract_ops triggers and stores result_summary", () => {
+    expect(
+      validateTriggerInput({
+        command: "scan_contract_ops",
+        factory: "contract-ops",
+        comp_tier: "T4_150_PLUS",
+      })
+    ).toEqual({
+      ok: true,
+      command: "scan_contract_ops",
+      factory: "contract-ops",
+      comp_tier: "T4_150_PLUS",
+    });
+
+    expect(
+      validateTriggerInput({
+        command: "scan_contract_ops",
+        comp_tier: "INVALID_TIER",
+      })
+    ).toMatchObject({ ok: false, statusCode: 400 });
+
+    const store = new LocalTriggerStore();
+    const res = store.enqueue({
+      command: "scan_contract_ops",
+      factory: "contract-ops",
+      comp_tier: "T3_115_149",
+    });
+    expect(res.ok).toBe(true);
+    expect(res.trigger?.comp_tier).toBe("T3_115_149");
+    expect(findActiveTrigger(store.list(), "scan_contract_ops", "contract-ops", "T3_115_149")?.id).toBe(
+      res.trigger?.id
+    );
+    expect(findActiveTrigger(store.list(), "scan_contract_ops", "contract-ops", "T4_150_PLUS")).toBeUndefined();
+
+    const updated = store.updateStatus(res.trigger!.id, "completed", "+2 leads");
+    expect(updated?.result_summary).toBe("+2 leads");
   });
 });

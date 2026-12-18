@@ -13,7 +13,7 @@ export interface EnqueueTriggerResult {
 export class LocalTriggerStore {
   private readonly triggers: RemoteTrigger[] = [];
 
-  enqueue(input: { command?: unknown; factory?: unknown }): EnqueueTriggerResult {
+  enqueue(input: { command?: unknown; factory?: unknown; comp_tier?: unknown }): EnqueueTriggerResult {
     const validated = validateTriggerInput(input);
     if (!validated.ok) {
       return {
@@ -28,6 +28,7 @@ export class LocalTriggerStore {
       id: `trg-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
       command: validated.command,
       ...(validated.factory ? { factory: validated.factory } : {}),
+      ...(validated.comp_tier ? { comp_tier: validated.comp_tier } : {}),
       status: "queued",
       requested_at: new Date().toISOString(),
     };
@@ -65,10 +66,13 @@ export class LocalTriggerStore {
     return queued;
   }
 
-  updateStatus(id: string, status: TriggerStatus): RemoteTrigger | null {
+  updateStatus(id: string, status: TriggerStatus, resultSummary?: string): RemoteTrigger | null {
     const found = this.triggers.find((t) => t.id === id);
     if (!found) return null;
     found.status = status;
+    if (resultSummary !== undefined) {
+      found.result_summary = resultSummary;
+    }
     return { ...found };
   }
 }

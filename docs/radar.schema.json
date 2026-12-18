@@ -1,0 +1,288 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.com/schemas/pocket-radar.schema.json",
+  "title": "Pocket Radar Snapshot & Trigger Schema",
+  "description": "JSON Schema describing the Pocket Radar snapshot payload, factory tiles, sub-app data modules, and remote action triggers pushed via POST /api/sync/snapshot and POST /api/triggers.",
+  "type": "object",
+  "required": ["schema_version", "generated_at", "counts", "factories", "bulletin", "calendar", "completed"],
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": { "type": "string", "examples": ["1.0.0"] },
+    "generated_at": { "type": "string", "format": "date-time" },
+    "counts": {
+      "type": "object",
+      "required": [
+        "factories_total",
+        "hard_gates",
+        "in_flight",
+        "ready_for_me",
+        "steady",
+        "active_leases",
+        "dirty_repos"
+      ],
+      "properties": {
+        "factories_total": { "type": "integer", "minimum": 0 },
+        "hard_gates": { "type": "integer", "minimum": 0 },
+        "in_flight": { "type": "integer", "minimum": 0 },
+        "ready_for_me": { "type": "integer", "minimum": 0 },
+        "steady": { "type": "integer", "minimum": 0 },
+        "active_leases": { "type": "integer", "minimum": 0 },
+        "dirty_repos": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "factories": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/FactoryTile" }
+    },
+    "bulletin": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/BulletinItem" }
+    },
+    "calendar": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/CalendarEntry" }
+    },
+    "completed": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/CompletedEntry" }
+    },
+    "queues": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": { "$ref": "#/$defs/OutboxQueueItem" }
+      }
+    },
+    "last_run": { "$ref": "#/$defs/LastRunRecord" },
+    "contract_ops_funnel": { "$ref": "#/$defs/ContractOpsFunnel" },
+    "studio_field_ops": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/StudioFieldOpsTarget" }
+    },
+    "auto_sales": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/AutoSalesVehicle" }
+    },
+    "git_ops_audit": { "$ref": "#/$defs/GitOpsAuditReport" }
+  },
+  "$defs": {
+    "FactoryTile": {
+      "type": "object",
+      "required": ["slug", "campus", "domain", "status", "dirty_files", "leased", "badge_count", "level", "blockers", "news"],
+      "properties": {
+        "slug": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+        "campus": { "type": "string", "enum": ["home", "enterprise"] },
+        "badge": { "type": "string" },
+        "icon": { "type": "string" },
+        "accent": { "type": "string" },
+        "status_orb": { "type": "string" },
+        "domain": { "type": "string" },
+        "status": { "type": "string" },
+        "dirty_files": { "type": "integer", "minimum": 0 },
+        "loose_files": { "type": "array", "items": { "type": "string" } },
+        "leased": { "type": "boolean" },
+        "badge_count": { "type": "integer", "minimum": 0 },
+        "level": { "type": "string", "enum": ["critical", "ready", "clear"] },
+        "blockers": { "type": "array", "items": { "$ref": "#/$defs/FactoryBlocker" } },
+        "news": { "type": "array", "items": { "$ref": "#/$defs/NewsStory" } },
+        "paste_cards": { "type": "array", "items": { "$ref": "#/$defs/PasteCard" } },
+        "dispatch_log": { "type": "array", "items": { "type": "object" } },
+        "dispatch_wave": { "type": "object" }
+      }
+    },
+    "FactoryBlocker": {
+      "type": "object",
+      "required": ["id", "lane", "kind", "title", "detail", "options"],
+      "properties": {
+        "id": { "type": "string" },
+        "lane": { "type": "string" },
+        "kind": { "type": "string" },
+        "title": { "type": "string" },
+        "detail": { "type": "string" },
+        "calm_action": { "type": "string" },
+        "options": { "type": "array", "items": { "type": "string" } },
+        "created_at": { "type": "string" },
+        "updated_at": { "type": "string" }
+      }
+    },
+    "NewsStory": {
+      "type": "object",
+      "required": ["id", "date", "kind", "headline", "detail"],
+      "properties": {
+        "id": { "type": "string" },
+        "date": { "type": "string" },
+        "kind": { "type": "string" },
+        "headline": { "type": "string" },
+        "detail": { "type": "string" }
+      }
+    },
+    "PasteCard": {
+      "type": "object",
+      "required": ["id", "title", "company", "role", "url", "paste_pitch", "status"],
+      "properties": {
+        "id": { "type": "string" },
+        "card_type": { "type": "string", "enum": ["DEAL_REPLY", "EMAIL_OUTREACH", "PORTAL_ASSIST", "INFO_ACTION"] },
+        "workflow_type": { "type": "string" },
+        "turn_state": { "type": "string", "enum": ["NEXT", "WAIT"] },
+        "zone": { "type": "string", "enum": ["EMAIL_LEADS", "PORTAL_LEADS", "DONE"] },
+        "score": { "type": ["number", "null"] },
+        "title": { "type": "string" },
+        "company": { "type": "string" },
+        "role": { "type": "string" },
+        "url": { "type": "string" },
+        "paste_pitch": { "type": "string" },
+        "status": { "type": "string" },
+        "cta_label": { "type": "string" },
+        "is_done": { "type": "boolean" }
+      }
+    },
+    "BulletinItem": {
+      "type": "object",
+      "required": ["id", "category", "date", "title", "detail", "options"],
+      "properties": {
+        "id": { "type": "string" },
+        "category": { "type": "string" },
+        "account": { "type": "string" },
+        "date": { "type": "string" },
+        "title": { "type": "string" },
+        "detail": { "type": "string" },
+        "options": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "CalendarEntry": {
+      "type": "object",
+      "required": ["id", "date", "title", "source"],
+      "properties": {
+        "id": { "type": "string" },
+        "date": { "type": "string" },
+        "title": { "type": "string" },
+        "source": { "type": "string" }
+      }
+    },
+    "CompletedEntry": {
+      "type": "object",
+      "required": ["id", "date", "area", "title", "done_by", "notes"],
+      "properties": {
+        "id": { "type": "string" },
+        "date": { "type": "string" },
+        "area": { "type": "string" },
+        "title": { "type": "string" },
+        "done_by": { "type": "string" },
+        "notes": { "type": "string" }
+      }
+    },
+    "OutboxQueueItem": {
+      "type": "object",
+      "required": ["id", "factory", "target", "channel", "status"],
+      "properties": {
+        "id": { "type": "string" },
+        "factory": { "type": "string" },
+        "target": { "type": "string" },
+        "channel": { "type": "string" },
+        "apply_url": { "type": "string" },
+        "clipboard_text": { "type": "string" },
+        "status": { "type": "string" },
+        "choices": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "LastRunRecord": {
+      "type": "object",
+      "required": ["timestamp", "workspace", "objective", "status"],
+      "properties": {
+        "timestamp": { "type": "string" },
+        "workspace": { "type": "string" },
+        "objective": { "type": "string" },
+        "status": { "type": "string" },
+        "tests_passed": { "type": "string" },
+        "summary_lines": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "ContractOpsFunnel": {
+      "type": "object",
+      "required": ["schema_version", "generated_at", "summary", "leads"],
+      "properties": {
+        "schema_version": { "type": "string" },
+        "generated_at": { "type": "string" },
+        "summary": { "type": "object" },
+        "leads": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "StudioFieldOpsTarget": {
+      "type": "object",
+      "required": ["slug", "shop_name", "city", "address", "priority", "pitch_hook", "status"],
+      "properties": {
+        "slug": { "type": "string" },
+        "shop_name": { "type": "string" },
+        "city": { "type": "string" },
+        "address": { "type": "string" },
+        "priority": { "type": "integer" },
+        "pitch_hook": { "type": "string" },
+        "status": { "type": "string" }
+      }
+    },
+    "AutoSalesVehicle": {
+      "type": "object",
+      "required": ["slug", "headline", "price", "status", "location", "odometer", "title", "showroom_url", "highlights", "channels", "snippets", "specs", "disclosures"],
+      "properties": {
+        "slug": { "type": "string" },
+        "headline": { "type": "string" },
+        "price": { "type": "string" },
+        "status": { "type": "string" },
+        "location": { "type": "string" },
+        "odometer": { "type": "string" },
+        "title": { "type": "string" },
+        "showroom_url": { "type": "string", "format": "uri" },
+        "highlights": { "type": "array", "items": { "type": "string" } },
+        "channels": { "type": "array", "items": { "type": "object" } },
+        "snippets": { "type": "array", "items": { "type": "object" } },
+        "specs": { "type": "array", "items": { "type": "object" } },
+        "disclosures": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "GitOpsAuditReport": {
+      "type": "object",
+      "required": ["ok", "verdict", "overall", "owner", "generated_at", "counts", "repos"],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "verdict": { "type": "string", "enum": ["GREEN", "YELLOW", "RED"] },
+        "overall": { "type": "string", "enum": ["GREEN", "YELLOW", "RED"] },
+        "owner": { "type": "string" },
+        "generated_at": { "type": "string" },
+        "counts": {
+          "type": "object",
+          "required": ["GREEN", "YELLOW", "RED"],
+          "properties": {
+            "GREEN": { "type": "integer", "minimum": 0 },
+            "YELLOW": { "type": "integer", "minimum": 0 },
+            "RED": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "repos": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "RemoteTrigger": {
+      "type": "object",
+      "required": ["id", "command", "status", "requested_at"],
+      "properties": {
+        "id": { "type": "string" },
+        "command": {
+          "type": "string",
+          "enum": [
+            "run_rounds",
+            "check_email",
+            "scan_contract_ops",
+            "run_factory_round",
+            "audit_factory",
+            "contract_ops_dispatch_live",
+            "run_git_audit"
+          ]
+        },
+        "factory": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+        "comp_tier": { "type": "string", "enum": ["T4_150_PLUS", "T3_115_149", "T2_90_114", "T1_75_89"] },
+        "status": { "type": "string", "enum": ["queued", "running", "completed", "failed"] },
+        "requested_at": { "type": "string", "format": "date-time" },
+        "result_summary": { "type": "string" }
+      }
+    }
+  }
+}
