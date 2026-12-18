@@ -38,6 +38,10 @@ export interface PasteCard {
   card_type?: "DEAL_REPLY" | "EMAIL_OUTREACH" | "PORTAL_ASSIST" | "INFO_ACTION" | string;
   workflow_type?: "EMAIL_REPLY" | "EMAIL_OUTREACH" | "PORTAL_PLATFORM" | "PORTAL_ASSIST" | "INFO_SETUP" | string;
   turn_state?: "NEXT" | "WAIT" | string;
+  zone?: "EMAIL_LEADS" | "PORTAL_LEADS" | "DONE" | string;
+  engagement_track?: "CONTRACT" | "W2" | string;
+  score_tier?: "QUALIFIED_75_PLUS" | "BACKFILL_65_74" | string;
+  cta_label?: string;
   is_done?: boolean;
   tier_badge?: string;
   title: string;
@@ -58,6 +62,13 @@ export interface PasteCard {
   next_action?: string;
   guided_reply?: string;
   imap_ref?: string;
+  x_gm_thrid?: string;
+  thread_history?: [string, string, string, string][];
+  last_direction?: "INBOUND" | "OUTBOUND" | string;
+  turn_owner?: "INBOUND_OWES_PILOT" | "OUTBOUND_AWAITING_THEM" | "CLOSED_NO_ACTION" | string;
+  story_summary?: string;
+  pilot_note?: string;
+  staged_reply?: string;
 }
 
 export interface DealReplyOutboxEvent {
@@ -257,6 +268,54 @@ export interface StudioFieldOpsTarget {
   notes?: StudioFieldNote[];
 }
 
+export interface AutoSalesChannel {
+  id: string;
+  name: string;
+  status: "LIVE" | "PAUSED" | "SOLD" | string;
+  price: string;
+  metric_primary: string;
+  metric_secondary?: string;
+  ad_id?: string;
+  handle?: string;
+  email?: string;
+  url?: string;
+  note?: string;
+}
+
+export interface AutoSalesSnippet {
+  id: string;
+  label: string;
+  hint?: string;
+  text: string;
+}
+
+export interface AutoSalesSpecRow {
+  label: string;
+  value: string;
+}
+
+export interface AutoSalesVehicle {
+  slug: string;
+  emoji?: string;
+  headline: string;
+  subtitle?: string;
+  price: string;
+  status: "ACTIVE" | "PENDING" | "SOLD" | string;
+  location: string;
+  odometer: string;
+  title: string;
+  vin_prefix?: string;
+  showroom_url: string;
+  contact_email?: string;
+  highlights: string[];
+  channels: AutoSalesChannel[];
+  snippets: AutoSalesSnippet[];
+  specs: AutoSalesSpecRow[];
+  disclosures: string[];
+  last_qa_at?: string;
+  last_qa_status?: string;
+}
+
 export interface PocketSnapshot {
   schema_version: string;
   generated_at: string;
@@ -277,6 +336,7 @@ export interface PocketSnapshot {
   last_run?: LastRunRecord;
   contract_ops_funnel?: ContractOpsFunnel;
   studio_field_ops?: StudioFieldOpsTarget[];
+  auto_sales?: AutoSalesVehicle[];
 }
 
 export interface DecisionRecord {

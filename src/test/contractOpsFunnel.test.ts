@@ -12,7 +12,10 @@ import {
   normalizeHistoryDirection,
   partitionContractOpsCards,
   partitionDeckZones,
+  partitionStructuredDeck,
   resolveCardTurnState,
+  resolveEngagementTrack,
+  resolveScoreTier,
   resolveCardWorkflowType,
   resolveDealBadgeTone,
   resolveLeadHref,
@@ -533,8 +536,31 @@ describe("Contract-Ops Funnel Helpers", () => {
     expect(resolveCardTurnState(cards[3])).toBe("NEXT");
 
     const { emailLeads, portalLeads } = partitionDeckZones(cards);
-    expect(emailLeads.map((c) => c.id)).toEqual(["flywheel-next", "hn-wait"]);
+    expect(emailLeads.map((c) => c.id)).toEqual(["flywheel-next"]);
     expect(portalLeads.map((c) => c.id)).toEqual(["portal-ready", "portal-low"]);
+
+    const structured = partitionStructuredDeck([
+      ...cards,
+      {
+        id: "w2-ready",
+        card_type: "PORTAL_ASSIST",
+        workflow_type: "PORTAL_ASSIST",
+        company: "Acme Corp",
+        role: "Staff AI Engineer (Full-Time W2)",
+        title: "Acme Corp — Staff AI Engineer (Full-Time W2)",
+        url: "https://linkedin.com/jobs/view/123",
+        score: 80,
+        status: "READY",
+        paste_pitch: "Hi",
+      },
+    ]);
+    expect(structured.emailLeads.map((c) => c.id)).toEqual(["flywheel-next"]);
+    expect(structured.waitingDoneLeads.map((c) => c.id)).toEqual(["hn-wait"]);
+    expect(structured.contractLeads.map((c) => c.id)).toEqual(["portal-ready"]);
+    expect(structured.w2Leads.map((c) => c.id)).toEqual(["w2-ready"]);
+    expect(structured.backfillLeads.map((c) => c.id)).toEqual(["portal-low"]);
+    expect(resolveEngagementTrack(structured.w2Leads[0])).toBe("W2");
+    expect(resolveScoreTier(structured.backfillLeads[0])).toBe("BACKFILL_65_74");
   });
 
   it("formats tappable funnel pill explanations with real PST timestamps", () => {

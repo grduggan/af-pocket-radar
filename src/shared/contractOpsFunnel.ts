@@ -256,6 +256,65 @@ export function sortPocketRadarDeck(cards: readonly PasteCard[]): PasteCard[] {
   });
 }
 
+export type EngagementTrack = "CONTRACT" | "W2";
+export type ScoreTier = "QUALIFIED_75_PLUS" | "BACKFILL_65_74";
+
+const CONTRACT_TRACK_RE =
+  /\b(contract|c2c|corp[- ]to[- ]corp|1099|sprint|advisory|fractional|freelance|consultant|consulting|interim|part[- ]time|hourly|staffing|solutions|talent|recruiting|recruitment)\b/i;
+const W2_TRACK_RE = /\b(w-?2|full[- ]time|fte|salaried|permanent)\b/i;
+
+export function resolveScoreTier(
+  card: Pick<PasteCard, "score" | "status" | "tier_badge" | "score_tier">
+): ScoreTier {
+  const explicit = String(card.score_tier || "").trim().toUpperCase();
+  if (explicit === "QUALIFIED_75_PLUS" || explicit === "BACKFILL_65_74") {
+    return explicit;
+  }
+  return isLowOrStaleCard(card) ? "BACKFILL_65_74" : "QUALIFIED_75_PLUS";
+}
+
+export function resolveEngagementTrack(
+  card: Pick<
+    PasteCard,
+    "engagement_track" | "card_type" | "company" | "role" | "title" | "assist_reason" | "next_action" | "deal_value" | "url"
+  >
+): EngagementTrack {
+  const explicit = String(card.engagement_track || "").trim().toUpperCase();
+  if (explicit === "CONTRACT" || explicit === "W2") {
+    return explicit;
+  }
+  const ct = String(card.card_type || "").trim().toUpperCase();
+  const comp = String(card.company || "").toLowerCase();
+  if (
+    ct === "DEAL_REPLY" ||
+    ct === "INFO_ACTION" ||
+    comp.includes("flywheel") ||
+    comp.includes("contra") ||
+    comp.includes("a.team") ||
+    comp.includes("micro1") ||
+    comp.includes("dualtee")
+  ) {
+    return "CONTRACT";
+  }
+  const meta = [
+    card.company,
+    card.role,
+    card.title,
+    card.assist_reason,
+    card.next_action,
+    card.deal_value,
+    card.url,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const hasContract = CONTRACT_TRACK_RE.test(meta);
+  const hasW2 = W2_TRACK_RE.test(meta);
+  if (hasW2 && !hasContract) {
+    return "W2";
+  }
+  return "CONTRACT";
+}
+
 export function partitionDeckZones(cards: readonly PasteCard[]): {
   emailLeads: PasteCard[];
   portalLeads: PasteCard[];
@@ -265,7 +324,9 @@ export function partitionDeckZones(cards: readonly PasteCard[]): {
   for (const card of cards) {
     const wf = resolveCardWorkflowType(card);
     if (isEmailZoneWorkflow(wf)) {
-      emailRaw.push(card);
+      if (resolveCardTurnState(card) === "NEXT" && card.zone !== "DONE") {
+        emailRaw.push(card);
+      }
     } else {
       portalRaw.push(card);
     }
@@ -278,6 +339,9 @@ export function partitionDeckZones(cards: readonly PasteCard[]): {
       const turnA = resolveCardTurnState(a) === "NEXT" ? 0 : 1;
       const turnB = resolveCardTurnState(b) === "NEXT" ? 0 : 1;
       if (turnA !== turnB) return turnA - turnB;
+      const flyA = String(a.company || "").toLowerCase().includes("flywheel") ? 0 : 1;
+      const flyB = String(b.company || "").toLowerCase().includes("flywheel") ? 0 : 1;
+      if (flyA !== flyB) return flyA - flyB;
       const wfA = resolveCardWorkflowType(a);
       const wfB = resolveCardWorkflowType(b);
       const wfRank = (wf: CardWorkflowType): number => {
@@ -301,6 +365,64 @@ export function partitionDeckZones(cards: readonly PasteCard[]): {
   return {
     emailLeads: sortZone(emailRaw),
     portalLeads: sortZone(portalRaw),
+  };
+}
+
+export function partitionStructuredDeck(cards: readonly PasteCard[]): {
+  emailLeads: PasteCard[];
+  contractLeads: PasteCard[];
+  w2Leads: PasteCard[];
+  backfillLeads: PasteCard[];
+  waitingDoneLeads: PasteCard[];
+} {
+  const emailRaw: PasteCard[] = [];
+  const contractRaw: PasteCard[] = [];
+  const w2Raw: PasteCard[] = [];
+  const backfillRaw: PasteCard[] = [];
+  const waitingDoneRaw: PasteCard[] = [];
+
+  for (const card of cards) {
+    const st = String(card.status || "").trim().toUpperCase();
+    const turn = resolveCardTurnState(card);
+    const isWaitOrDone =
+      Boolean(card.is_done || card.sent_at || st === "SENT_ACKED" || card.zone === "DONE") ||
+      turn === "WAIT";
+    if (isWaitOrDone) {
+      waitingDoneRaw.push(card);
+      continue;
+    }
+    const wf = resolveCardWorkflowType(card);
+    if (isEmailZoneWorkflow(wf)) {
+      emailRaw.push(card);
+      continue;
+    }
+    if (resolveScoreTier(card) === "BACKFILL_65_74") {
+      backfillRaw.push(card);
+      continue;
+    }
+    if (resolveEngagementTrack(card) === "W2") {
+      w2Raw.push(card);
+    } else {
+      contractRaw.push(card);
+    }
+  }
+
+  const sortPortal = (list: PasteCard[]): PasteCard[] =>
+    [...list].sort((a, b) => {
+      const flyA = String(a.company || "").toLowerCase().includes("flywheel") ? 0 : 1;
+      const flyB = String(b.company || "").toLowerCase().includes("flywheel") ? 0 : 1;
+      if (flyA !== flyB) return flyA - flyB;
+      const scoreDiff = Number(b.score ?? 0) - Number(a.score ?? 0);
+      if (scoreDiff !== 0) return scoreDiff;
+      return String(a.company || "").localeCompare(String(b.company || ""));
+    });
+
+  return {
+    emailLeads: partitionDeckZones(emailRaw).emailLeads,
+    contractLeads: sortPortal(contractRaw),
+    w2Leads: sortPortal(w2Raw),
+    backfillLeads: sortPortal(backfillRaw),
+    waitingDoneLeads: waitingDoneRaw,
   };
 }
 
@@ -433,13 +555,17 @@ export function computeContractOpsStatusStrip(
   const capLimit = funnel?.summary?.daily_cap_limit ?? 25;
   const bufferReady = wave?.ready_count ?? 0;
 
-  // Next scheduled wave window (08:30, 11:30, 14:30, 17:30 PST)
+  // Next scheduled wave window (05:30, 06:30, 07:30, 08:30, 11:30, 14:30, 16:30, 19:30 PST)
   const pstMinutes = ((now.getUTCHours() - 8 + 24) % 24) * 60 + now.getUTCMinutes();
   const windows = [
+    { mins: 5 * 60 + 30, label: "05:30" },
+    { mins: 6 * 60 + 30, label: "06:30" },
+    { mins: 7 * 60 + 30, label: "07:30" },
     { mins: 8 * 60 + 30, label: "08:30" },
     { mins: 11 * 60 + 30, label: "11:30" },
     { mins: 14 * 60 + 30, label: "14:30" },
-    { mins: 17 * 60 + 30, label: "17:30" },
+    { mins: 16 * 60 + 30, label: "16:30" },
+    { mins: 19 * 60 + 30, label: "19:30" },
   ];
   const next = windows.find((w) => w.mins > pstMinutes) ?? windows[0];
 

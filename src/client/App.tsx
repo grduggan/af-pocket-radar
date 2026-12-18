@@ -25,10 +25,11 @@ import {
   isLowOrStaleCard,
   normalizeHistoryDirection,
   partitionContractOpsCards,
-  partitionDeckZones,
+  partitionStructuredDeck,
   resolveCardTurnState,
   resolveCardWorkflowType,
   resolveDealBadgeTone,
+  resolveScoreTier,
   sortPocketRadarDeck,
 } from "../shared/contractOpsFunnel";
 import { resolveQueueChoices } from "../shared/outbox";
@@ -49,6 +50,7 @@ import {
   triggerCommandLabel,
 } from "../shared/triggers";
 import type {
+  AutoSalesVehicle,
   FactoryTile,
   OutboxQueueItem,
   PasteCard,
@@ -169,6 +171,10 @@ export function App() {
   const [selectedFunnelPill, setSelectedFunnelPill] = useState<FunnelPillId | null>(null);
   const [coDrawerOpen, setCoDrawerOpen] = useState(false);
   const [expandedDealCardId, setExpandedDealCardId] = useState<string | null | undefined>(undefined);
+  const [contractTrackOpen, setContractTrackOpen] = useState(true);
+  const [w2TrackOpen, setW2TrackOpen] = useState(false);
+  const [backfillOpen, setBackfillOpen] = useState(false);
+  const [waitingDoneOpen, setWaitingDoneOpen] = useState(false);
   const [expandedDoneCardId, setExpandedDoneCardId] = useState<string | null>(null);
   const [expandedReplyIds, setExpandedReplyIds] = useState<Record<string, boolean>>({});
   const [expandedHistoryIds, setExpandedHistoryIds] = useState<Record<string, boolean>>({});
@@ -194,6 +200,8 @@ export function App() {
   const [dragOverSlug, setDragOverSlug] = useState<string | null>(null);
 
   const [studioSubApp, setStudioSubApp] = useState<"grid" | "field-ops">("grid");
+  const [autoSalesVehicleSlug, setAutoSalesVehicleSlug] = useState<string | null>(null);
+  const [autoSalesSpecsOpen, setAutoSalesSpecsOpen] = useState<boolean>(true);
   const [fieldOpsFilter, setFieldOpsFilter] = useState<"all" | CanonicalFieldOpsStatus>("all");
   const [expandedShopSlug, setExpandedShopSlug] = useState<string | null>(null);
   const [fieldNoteDrafts, setFieldNoteDrafts] = useState<Record<string, string>>({});
@@ -593,6 +601,8 @@ export function App() {
 
   const handleOpenFactory = async (slug: string) => {
     setFocusedSlug(slug);
+    setStudioSubApp("grid");
+    setAutoSalesVehicleSlug(null);
     setExpandedNewsId(null);
     const optimisticNow = new Date().toISOString();
     setLastSeenMap((prev) => ({ ...prev, [slug]: optimisticNow }));
@@ -1231,9 +1241,9 @@ export function App() {
                       } as React.CSSProperties
                     }
                   >
-                    {selectedFactory.slug === "studio" ? (
-                      <div className="studio-compact-topbar" data-testid="studio-topbar">
-                        {studioSubApp === "field-ops" ? (
+                    {selectedFactory.slug === "studio" || selectedFactory.slug === "auto-sales" ? (
+                      <div className="studio-compact-topbar" data-testid={selectedFactory.slug === "studio" ? "studio-topbar" : "auto-sales-topbar"}>
+                        {selectedFactory.slug === "studio" && studioSubApp === "field-ops" ? (
                           <>
                             <button
                               type="button"
@@ -1244,6 +1254,26 @@ export function App() {
                               «
                             </button>
                             <h2 className="studio-topbar-title">Studio / Field Ops</h2>
+                          </>
+                        ) : selectedFactory.slug === "auto-sales" && autoSalesVehicleSlug ? (
+                          <>
+                            <button
+                              type="button"
+                              className="compact-back-btn"
+                              aria-label="Back to Auto Sales"
+                              data-testid="auto-sales-back-btn"
+                              onClick={() => setAutoSalesVehicleSlug(null)}
+                            >
+                              «
+                            </button>
+                            <h2 className="studio-topbar-title">
+                              <span aria-hidden="true">
+                                {(state?.snapshot.auto_sales ?? []).find((v) => v.slug === autoSalesVehicleSlug)?.emoji || "🪲"}
+                              </span>
+                              <span>
+                                {(state?.snapshot.auto_sales ?? []).find((v) => v.slug === autoSalesVehicleSlug)?.headline || "Vehicle"}
+                              </span>
+                            </h2>
                           </>
                         ) : (
                           <>
@@ -1544,7 +1574,8 @@ export function App() {
 
                     {selectedFactory.dirty_files > 0 &&
                       selectedFactory.slug !== "contract-ops" &&
-                      selectedFactory.slug !== "studio" && (
+                      selectedFactory.slug !== "studio" &&
+                      selectedFactory.slug !== "auto-sales" && (
                       <div className="item-box git-dirty-box">
                         <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
                           <strong style={{ fontSize: 14 }}>Loose Git State</strong>
@@ -1577,7 +1608,14 @@ export function App() {
                         const st = String(c.status || "").trim().toUpperCase();
                         if (st === "CLOSED" || st === "PASSED") return false;
                         const ev = state?.deal_reply_events?.[c.id];
-                        return Boolean(c.is_done || c.sent_at || st === "SENT_ACKED" || ev?.status === "sent");
+                        return Boolean(
+                          c.is_done ||
+                            c.sent_at ||
+                            st === "SENT_ACKED" ||
+                            c.zone === "DONE" ||
+                            resolveCardTurnState(c) === "WAIT" ||
+                            ev?.status === "sent"
+                        );
                       };
                       const sentDoneDeals = coAllCards.filter(isSentDoneCard);
                       const sentDoneIds = new Set(sentDoneDeals.map((c) => c.id));
@@ -1588,10 +1626,16 @@ export function App() {
                       const dealReplies = rawDeals.filter((c) => !tombstonedIds[c.id] && !sentDoneIds.has(c.id));
                       const portalAssists = rawPortals.filter((c) => !tombstonedIds[c.id] && !sentDoneIds.has(c.id));
                       const deckCards = sortPocketRadarDeck([...dealReplies, ...portalAssists]).slice(0, 50);
-                      const { emailLeads, portalLeads } = partitionDeckZones(deckCards);
+                      const { emailLeads, contractLeads, w2Leads, backfillLeads } =
+                        partitionStructuredDeck(deckCards);
                       const emailDeckCount = emailLeads.length;
-                      const portalDeckCount = portalLeads.length;
-                      const firstActiveCard = emailLeads[0] ?? portalLeads[0] ?? null;
+                      const portalDeckCount = contractLeads.length + w2Leads.length;
+                      const qualified75Count = [
+                        ...emailLeads,
+                        ...contractLeads,
+                        ...w2Leads,
+                      ].filter((c) => resolveScoreTier(c) === "QUALIFIED_75_PLUS").length;
+                      const firstActiveCard = emailLeads[0] ?? contractLeads[0] ?? w2Leads[0] ?? null;
                       const resolvedExpandedDealId =
                         expandedDealCardId === undefined
                           ? firstActiveCard?.id ?? null
@@ -1626,7 +1670,7 @@ export function App() {
                                 <div className="co-drawer-title-row">
                                   <span className="co-drawer-title">Contract Ops</span>
                                   <span className="co-drawer-pills" data-testid="co-header-counts">
-                                    {deckCards.length} Leads · {emailDeckCount} ✉️ · {portalDeckCount} 🖥️
+                                    {qualified75Count} Qualified · {emailDeckCount} ✉️ · {portalDeckCount} 🖥️
                                   </span>
                                 </div>
                                 <span className="co-drawer-chevron" aria-hidden="true">
@@ -1681,8 +1725,8 @@ export function App() {
                                   {(
                                     [
                                       { id: "scraped" as const, num: getFunnelStageCount(funnel, "scraped"), label: "Scraped", hot: false },
-                                      { id: "quarantined" as const, num: quarantinedCount, label: "Quarantined <70", hot: false },
-                                      { id: "qualified" as const, num: getFunnelStageCount(funnel, "qualified"), label: "Qualified 70+", hot: false },
+                                      { id: "quarantined" as const, num: quarantinedCount, label: "Quarantined <75", hot: false },
+                                      { id: "qualified" as const, num: getFunnelStageCount(funnel, "qualified"), label: "Qualified 75+", hot: false },
                                       { id: "emailed" as const, num: getFunnelStageCount(funnel, "emailed"), label: "Emailed", hot: false },
                                       { id: "hot_replies" as const, num: getFunnelStageCount(funnel, "hot_replies"), label: "Hot Replies", hot: true },
                                       { id: "sent_today" as const, num: statusStrip.sentToday, label: "Sent Today", hot: false },
@@ -1736,7 +1780,8 @@ export function App() {
                                   const tone = resolveDealBadgeTone(card.status);
                                   const isLowStale = isLowOrStaleCard(card);
                                   const turnState = resolveCardTurnState(card);
-                                  const baseReply = card.guided_reply || card.paste_pitch || "";
+                                  const baseReply =
+                                    card.staged_reply || card.guided_reply || card.paste_pitch || "";
                                   const replyText = editedReplies[card.id] ?? baseReply;
                                   const isCardExpanded = resolvedExpandedDealId === card.id;
                                   const isComposerOpen = Boolean(expandedReplyIds[card.id]);
@@ -1754,6 +1799,12 @@ export function App() {
                                   const badgeTone = isInfoSetup ? "info" : tone;
                                   const portalHref = card.portal_url || card.url || "";
                                   const hasPortalUrl = /^https?:\/\//i.test(portalHref);
+                                  const isAssessmentCard =
+                                    Boolean(card.cta_label && /assessment/i.test(card.cta_label)) ||
+                                    /apply\/test|assessment/i.test(`${portalHref} ${nextAction} ${roleName}`) ||
+                                    entityName.toLowerCase().includes("flywheel");
+                                  const portalCtaLabel =
+                                    card.cta_label || (isAssessmentCard ? "Open Assessment" : "Open Portal & Copy");
                                   const outboxEv = state?.deal_reply_events?.[card.id];
                                   const createdMs = outboxEv?.created_at ? Date.parse(outboxEv.created_at) : NaN;
                                   const isTimedOut = Boolean(
@@ -1786,7 +1837,20 @@ export function App() {
                                       }`;
 
                                   const renderCardHistoryAccordion = (targetCard: PasteCard, cpName: string) => {
-                                    const entries = Array.isArray(targetCard.history) ? targetCard.history : [];
+                                    const rawEntries = Array.isArray(targetCard.history) && targetCard.history.length > 0
+                                      ? targetCard.history
+                                      : Array.isArray(targetCard.thread_history)
+                                      ? targetCard.thread_history.map((t) => ({
+                                          timestamp: t[0] || "",
+                                          direction: t[1] || "INBOUND",
+                                          channel: targetCard.channel === "portal" ? "Portal" : "Email",
+                                          counterparty: t[2] || cpName,
+                                          subject: t[3] || "",
+                                          detail: t[3] || "",
+                                          summary: t[3] || "",
+                                        }))
+                                      : [];
+                                    const entries = rawEntries;
                                     const historyExpanded = Boolean(expandedHistoryIds[targetCard.id]);
                                     return (
                                       <div className="co-history-wrap">
@@ -1971,6 +2035,17 @@ export function App() {
                                               </div>
                                             )}
                                           </div>
+                                          {card.story_summary && (
+                                            <div className="co-story-summary" data-testid="deal-story-summary">
+                                              {cleanDisplayText(card.story_summary)}
+                                            </div>
+                                          )}
+                                          {card.pilot_note && (
+                                            <div className="co-pilot-note" data-testid="deal-pilot-note">
+                                              <span className="co-pilot-note-label">Pilot Note:</span>
+                                              {cleanDisplayText(card.pilot_note)}
+                                            </div>
+                                          )}
 
                                           {isComposerOpen ? (
                                             <div className="co-composer-box" data-testid={`composer-${card.id}`}>
@@ -2010,7 +2085,7 @@ export function App() {
                                                       }
                                                     }}
                                                   >
-                                                    Open Portal &amp; Copy
+                                                    {portalCtaLabel}
                                                   </button>
                                                 )}
                                                 {replyText && (
@@ -2155,7 +2230,7 @@ export function App() {
                                                         }
                                                       }}
                                                     >
-                                                      Open Portal &amp; Copy
+                                                      {portalCtaLabel}
                                                     </button>
                                                     <button
                                                       type="button"
@@ -2223,14 +2298,66 @@ export function App() {
                                     <div className="co-zone-label" data-testid="zone-label-email">
                                       EMAIL LEADS ({emailLeads.length})
                                     </div>
-                                    {emailLeads.map(renderActiveDeckCard)}
+                                    {emailLeads.length === 0 ? (
+                                      <div className="co-caught-up-banner" data-testid="email-caught-up">
+                                        All Caught Up · 0 Replies Owed
+                                      </div>
+                                    ) : (
+                                      emailLeads.map(renderActiveDeckCard)
+                                    )}
 
                                     <hr className="co-powder-blue-divider" data-testid="powder-blue-divider" />
 
                                     <div className="co-zone-label" data-testid="zone-label-portal">
-                                      PORTAL LEADS ({portalLeads.length})
+                                      PORTAL LEADS ({portalDeckCount})
                                     </div>
-                                    {portalLeads.map(renderActiveDeckCard)}
+
+                                    <button
+                                      type="button"
+                                      className="co-track-accordion-btn"
+                                      aria-expanded={contractTrackOpen}
+                                      data-testid="accordion-contract-sprints"
+                                      onClick={() => setContractTrackOpen((prev) => !prev)}
+                                    >
+                                      <span>Contract &amp; Sprints ({contractLeads.length})</span>
+                                      <span aria-hidden="true">{contractTrackOpen ? "▾" : "▸"}</span>
+                                    </button>
+                                    {contractTrackOpen && contractLeads.map(renderActiveDeckCard)}
+
+                                    <button
+                                      type="button"
+                                      className="co-track-accordion-btn"
+                                      aria-expanded={w2TrackOpen}
+                                      data-testid="accordion-w2-roles"
+                                      onClick={() => setW2TrackOpen((prev) => !prev)}
+                                    >
+                                      <span>W-2 Roles ({w2Leads.length})</span>
+                                      <span aria-hidden="true">{w2TrackOpen ? "▾" : "▸"}</span>
+                                    </button>
+                                    {w2TrackOpen &&
+                                      (w2Leads.length === 0 ? (
+                                        <div className="muted" style={{ fontSize: 12, padding: "4px 2px 8px" }}>
+                                          No qualified 75+ W-2 roles in current wave.
+                                        </div>
+                                      ) : (
+                                        w2Leads.map(renderActiveDeckCard)
+                                      ))}
+
+                                    {backfillLeads.length > 0 && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          className="co-track-accordion-btn is-muted"
+                                          aria-expanded={backfillOpen}
+                                          data-testid="accordion-backfill-65-74"
+                                          onClick={() => setBackfillOpen((prev) => !prev)}
+                                        >
+                                          <span>Below-Floor 65–74 ({backfillLeads.length})</span>
+                                          <span aria-hidden="true">{backfillOpen ? "▾" : "▸"}</span>
+                                        </button>
+                                        {backfillOpen && backfillLeads.map(renderActiveDeckCard)}
+                                      </>
+                                    )}
                                   </>
                                 );
                               })()
@@ -2238,13 +2365,23 @@ export function App() {
 
                             {sentDoneDeals.length > 0 && (
                               <div className="co-done-section" data-testid="co-done-deck">
-                                <div className="co-zone-label" data-testid="zone-label-done">
-                                  DONE ({sentDoneDeals.length})
-                                </div>
-                                {sentDoneDeals.map((card) => {
+                                <button
+                                  type="button"
+                                  className="co-track-accordion-btn is-muted"
+                                  aria-expanded={waitingDoneOpen}
+                                  data-testid="zone-label-done"
+                                  onClick={() => setWaitingDoneOpen((prev) => !prev)}
+                                >
+                                  <span>Waiting / Done ({sentDoneDeals.length})</span>
+                                  <span aria-hidden="true">{waitingDoneOpen ? "▾" : "▸"}</span>
+                                </button>
+                                {waitingDoneOpen && sentDoneDeals.map((card) => {
                                   const outboxEv = state?.deal_reply_events?.[card.id];
                                   const sentAtIso = card.sent_at || (outboxEv?.status === "sent" ? outboxEv.sent_at : undefined);
                                   const sentHHMM = formatSentTimeHHMM(sentAtIso);
+                                  const isExplicitSent = Boolean(
+                                    card.is_done || card.sent_at || String(card.status || "").toUpperCase() === "SENT_ACKED" || outboxEv?.status === "sent"
+                                  );
                                   const entityName = cleanDisplayText(card.company || card.title);
                                   const roleName = cleanDisplayText(card.role);
                                   const nextAction = cleanDisplayText(card.next_action || card.assist_reason || "");
@@ -2290,12 +2427,21 @@ export function App() {
                                           </div>
                                         </div>
                                         <div className="field-shop-head-right">
-                                          <span
-                                            className="co-sent-pill"
-                                            data-testid={`sent-pill-${card.id}`}
-                                          >
-                                            ✓ Sent{sentHHMM ? ` ${sentHHMM}` : ""}
-                                          </span>
+                                          {isExplicitSent ? (
+                                            <span
+                                              className="co-sent-pill"
+                                              data-testid={`sent-pill-${card.id}`}
+                                            >
+                                              ✓ Sent{sentHHMM ? ` ${sentHHMM}` : ""}
+                                            </span>
+                                          ) : (
+                                            <span
+                                              className="co-wait-pill"
+                                              data-testid={`wait-pill-${card.id}`}
+                                            >
+                                              WAIT
+                                            </span>
+                                          )}
                                           <span className="field-chevron" aria-hidden="true">
                                             {isDoneExpanded ? "▾" : "▸"}
                                           </span>
@@ -2307,6 +2453,17 @@ export function App() {
                                           {nextAction && (
                                             <div className="co-next-step" data-testid="done-next-action">
                                               <span className="co-next-label">Next:</span> {nextAction}
+                                            </div>
+                                          )}
+                                          {card.story_summary && (
+                                            <div className="co-story-summary" data-testid="done-story-summary">
+                                              {cleanDisplayText(card.story_summary)}
+                                            </div>
+                                          )}
+                                          {card.pilot_note && (
+                                            <div className="co-pilot-note" data-testid="done-pilot-note">
+                                              <span className="co-pilot-note-label">Pilot Note:</span>
+                                              {cleanDisplayText(card.pilot_note)}
                                             </div>
                                           )}
                                           {sentPreview && (
@@ -2635,7 +2792,279 @@ export function App() {
                       );
                     })()}
 
-                    {pendingQueue.length > 0 && selectedFactory.slug !== "studio" && (
+                    {selectedFactory.slug === "auto-sales" && (() => {
+                      const vehicles: AutoSalesVehicle[] = state?.snapshot.auto_sales ?? [];
+                      const activeVehicle = autoSalesVehicleSlug
+                        ? vehicles.find((v) => v.slug === autoSalesVehicleSlug) ?? null
+                        : null;
+
+                      if (activeVehicle) {
+                        const liveChannels = activeVehicle.channels.filter((c) => c.status === "LIVE");
+                        return (
+                          <div className="auto-sales-detail" data-testid="auto-sales-detail">
+                            {/* Top Summary Strip */}
+                            <div className="auto-summary-card" data-testid="auto-sales-summary-strip">
+                              <div className="auto-summary-top">
+                                <div className="auto-summary-price-wrap">
+                                  <span className="auto-summary-price">{activeVehicle.price}</span>
+                                  <span className="auto-status-pill is-live">{activeVehicle.status}</span>
+                                </div>
+                                <span className="muted" style={{ fontSize: 12 }}>
+                                  {liveChannels.length} live channels
+                                </span>
+                              </div>
+                              {activeVehicle.subtitle && (
+                                <div className="auto-summary-subtitle">{activeVehicle.subtitle}</div>
+                              )}
+                              <div className="auto-summary-meta">
+                                <span>📍 {activeVehicle.location}</span>
+                                <span>⏱ {activeVehicle.odometer}</span>
+                                <span>📄 {activeVehicle.title}</span>
+                              </div>
+                              {activeVehicle.highlights.length > 0 && (
+                                <div className="auto-highlight-row">
+                                  {activeVehicle.highlights.map((h) => (
+                                    <span key={h} className="auto-highlight-chip">
+                                      {h}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                              <div className="auto-summary-actions">
+                                <a
+                                  href={activeVehicle.showroom_url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="pill-btn auto-action-primary"
+                                  data-testid="auto-sales-open-showroom"
+                                >
+                                  Open Showroom ↗
+                                </a>
+                                <button
+                                  type="button"
+                                  className="pill-btn auto-action-secondary"
+                                  data-testid="auto-sales-copy-showroom"
+                                  onClick={() =>
+                                    handleCopyText(
+                                      activeVehicle.showroom_url,
+                                      "Showroom link",
+                                      "auto-showroom-link"
+                                    )
+                                  }
+                                >
+                                  {copiedCardId === "auto-showroom-link" ? "✓ Copied Link" : "Copy Link"}
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* Channel Scorecards */}
+                            <div className="auto-section-block">
+                              <div className="section-label" style={{ margin: 0 }}>
+                                Live Channel Scorecards
+                              </div>
+                              <div className="auto-channel-grid" data-testid="auto-sales-channels">
+                                {activeVehicle.channels.map((ch) => (
+                                  <div key={ch.id} className="item-box auto-channel-card" data-testid={`auto-channel-${ch.id}`}>
+                                    <div className="auto-channel-head">
+                                      <strong className="auto-channel-name">{ch.name}</strong>
+                                      <span className="auto-status-pill is-live">{ch.status}</span>
+                                    </div>
+                                    <div className="auto-channel-metrics">
+                                      <span className="auto-channel-metric-main">{ch.metric_primary}</span>
+                                      {ch.metric_secondary && (
+                                        <span className="muted" style={{ fontSize: 12 }}>
+                                          · {ch.metric_secondary}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="auto-channel-submeta">
+                                      {ch.ad_id && <span>{ch.ad_id}</span>}
+                                      <span>{ch.price}</span>
+                                      {ch.handle && <span>@{ch.handle}</span>}
+                                    </div>
+                                    {ch.note && <div className="auto-channel-note">{ch.note}</div>}
+                                    {(ch.url || ch.email) && (
+                                      <div className="auto-channel-actions">
+                                        {ch.url && (
+                                          <a
+                                            href={ch.url}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            className="pill-btn auto-mini-btn"
+                                          >
+                                            Open ↗
+                                          </a>
+                                        )}
+                                        {ch.url && (
+                                          <button
+                                            type="button"
+                                            className="pill-btn auto-mini-btn"
+                                            onClick={() =>
+                                              handleCopyText(
+                                                ch.url!,
+                                                `${ch.name} link`,
+                                                `auto-ch-${ch.id}`
+                                              )
+                                            }
+                                          >
+                                            {copiedCardId === `auto-ch-${ch.id}` ? "✓ Copied" : "Copy"}
+                                          </button>
+                                        )}
+                                        {ch.email && (
+                                          <a
+                                            href={`mailto:${ch.email}`}
+                                            className="pill-btn auto-mini-btn"
+                                          >
+                                            Email ↗
+                                          </a>
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+
+                            {/* 1-Tap Buyer Reply Snippets */}
+                            <div className="auto-section-block">
+                              <div className="section-label" style={{ margin: 0 }}>
+                                1-Tap Buyer Reply Snippets
+                              </div>
+                              <div className="auto-snippet-list" data-testid="auto-sales-snippets">
+                                {activeVehicle.snippets.map((snip) => {
+                                  const copyKey = `auto-snip-${snip.id}`;
+                                  return (
+                                    <div key={snip.id} className="item-box auto-snippet-card">
+                                      <div className="auto-snippet-head">
+                                        <div>
+                                          <strong style={{ fontSize: 14 }}>{snip.label}</strong>
+                                          {snip.hint && (
+                                            <div className="muted" style={{ fontSize: 12 }}>
+                                              {snip.hint}
+                                            </div>
+                                          )}
+                                        </div>
+                                        <button
+                                          type="button"
+                                          className="pill-btn auto-copy-btn"
+                                          data-testid={`auto-sales-copy-${snip.id}`}
+                                          onClick={() =>
+                                            handleCopyText(snip.text, snip.label, copyKey)
+                                          }
+                                        >
+                                          {copiedCardId === copyKey ? "✓ Copied" : "Copy"}
+                                        </button>
+                                      </div>
+                                      <div className="auto-snippet-preview">{snip.text}</div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+
+                            {/* Spec & Receipt Sheet */}
+                            <div className="auto-section-block">
+                              <button
+                                type="button"
+                                className="auto-specs-toggle"
+                                aria-expanded={autoSalesSpecsOpen}
+                                onClick={() => setAutoSalesSpecsOpen((prev) => !prev)}
+                              >
+                                <span className="section-label" style={{ margin: 0 }}>
+                                  Spec &amp; Receipt Sheet
+                                </span>
+                                <span className="muted" style={{ fontSize: 12 }}>
+                                  {autoSalesSpecsOpen ? "Hide ▴" : "Show ▾"}
+                                </span>
+                              </button>
+                              {autoSalesSpecsOpen && (
+                                <div className="item-box auto-specs-card" data-testid="auto-sales-specs">
+                                  <div className="auto-spec-rows">
+                                    {activeVehicle.specs.map((row) => (
+                                      <div key={row.label} className="auto-spec-row">
+                                        <span className="auto-spec-label">{row.label}</span>
+                                        <span className="auto-spec-value">{row.value}</span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                  {activeVehicle.disclosures.length > 0 && (
+                                    <div className="auto-disclosures">
+                                      <div className="auto-spec-label" style={{ marginBottom: 4 }}>
+                                        Honest Disclosures
+                                      </div>
+                                      <ul className="auto-disclosure-list">
+                                        {activeVehicle.disclosures.map((d, idx) => (
+                                          <li key={idx}>{d}</li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div className="studio-subapp-section" data-testid="auto-sales-grid">
+                          {vehicles.length === 0 ? (
+                            <div className="item-box muted">
+                              No vehicles synced yet. Run <code>pocket_sync.py</code> to load active listings.
+                            </div>
+                          ) : (
+                            <div className="auto-vehicle-list">
+                              {vehicles.map((v) => {
+                                const marketplaceCount = v.channels.filter(
+                                  (c) => c.status === "LIVE" && c.id !== "showroom"
+                                ).length;
+                                return (
+                                  <button
+                                    key={v.slug}
+                                    type="button"
+                                    className="auto-vehicle-hero-tile"
+                                    data-testid={`auto-sales-tile-${v.slug}`}
+                                    onClick={() => setAutoSalesVehicleSlug(v.slug)}
+                                  >
+                                    <div className="auto-hero-icon" aria-hidden="true">
+                                      {v.emoji || "🚗"}
+                                    </div>
+                                    <div className="auto-hero-body">
+                                      <div className="auto-hero-title-row">
+                                        <span className="auto-hero-title">{v.headline}</span>
+                                        <span className="auto-hero-price">{v.price}</span>
+                                      </div>
+                                      <div className="auto-hero-meta-row">
+                                        <span className="auto-status-pill is-live">
+                                          {marketplaceCount} Live Channels
+                                        </span>
+                                        <span className="muted" style={{ fontSize: 12 }}>
+                                          {v.location}
+                                        </span>
+                                      </div>
+                                    </div>
+                                    <span className="auto-hero-chevron" aria-hidden="true">
+                                      ›
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          <div className="studio-bridge-row">
+                            <span
+                              className={`freshness-pill ${freshness.stale ? "is-stale" : ""}`}
+                              data-testid="auto-sales-mac-bridge"
+                            >
+                              Mac bridge: {freshness.label}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {pendingQueue.length > 0 && selectedFactory.slug !== "studio" && selectedFactory.slug !== "auto-sales" && (
                       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                         <div className="section-label" style={{ margin: 0 }}>
                           Approval &amp; Action Pill Queue ({pendingQueue.length} pending)
@@ -2711,7 +3140,8 @@ export function App() {
                     )}
 
                     {selectedFactory.slug !== "contract-ops" &&
-                      selectedFactory.slug !== "studio" && (() => {
+                      selectedFactory.slug !== "studio" &&
+                      selectedFactory.slug !== "auto-sales" && (() => {
                       const isDismissed = (id: string) => {
                         const c = (tombstonedIds[id] || decisions[id]?.choice || "").toLowerCase();
                         return c === "done" || c === "snooze 3d" || c === "skip";
@@ -2766,7 +3196,7 @@ export function App() {
                       );
                     })()}
 
-                    {selectedFactory.slug !== "contract-ops" && selectedFactory.slug !== "studio" && (
+                    {selectedFactory.slug !== "contract-ops" && selectedFactory.slug !== "studio" && selectedFactory.slug !== "auto-sales" && (
                       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                         <div className="section-label" style={{ margin: 0 }}>
                           Factory News Feed ({selectedFactory.news.length} stories · tap to drill down)
