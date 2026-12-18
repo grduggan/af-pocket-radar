@@ -31,5 +31,8 @@
   ],
   "vars": {
     "APP_NAME": "Pocket Radar"
+  },
+  "ai": {
+    "binding": "AI"
   }
 }

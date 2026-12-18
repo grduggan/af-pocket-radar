@@ -42,6 +42,9 @@ export interface PasteCard {
   zone?: "EMAIL_LEADS" | "PORTAL_LEADS" | "DONE" | string;
   engagement_track?: "CONTRACT" | "W2" | string;
   score_tier?: "QUALIFIED_75_PLUS" | "BACKFILL_65_74" | string;
+  comp_tier?: "T4_150_PLUS" | "T3_115_149" | "T2_90_114" | "T1_75_89" | string;
+  comp_tier_label?: string;
+  duplicate_send_blocked?: boolean;
   cta_label?: string;
   is_done?: boolean;
   tier_badge?: string;
@@ -145,11 +148,29 @@ export interface ContractOpsFunnelLead {
   url?: string;
 }
 
+export type CompTierKey = "T4_150_PLUS" | "T3_115_149" | "T2_90_114" | "T1_75_89";
+
+export interface ContractOpsTierCounts {
+  T4_150_PLUS: number;
+  T3_115_149: number;
+  T2_90_114: number;
+  T1_75_89: number;
+}
+
 export interface ContractOpsFunnel {
   schema_version: string;
   generated_at: string;
   last_scraped_at?: string;
   last_wave_at?: string;
+  next_wave_at?: string;
+  tier_counts?: ContractOpsTierCounts;
+  awaiting_you_next?: number;
+  awaiting_reply_wait?: number;
+  follow_ups_sent?: number;
+  closed_done?: number;
+  hot_replies?: number;
+  filtered_held?: number;
+  recent_runs?: string[];
   min_dispatch_score?: number;
   summary: ContractOpsFunnelSummary;
   leads: ContractOpsFunnelLead[];
@@ -386,8 +407,10 @@ export interface RemoteTrigger {
   id: string;
   command: TriggerCommand;
   factory?: string;
+  comp_tier?: CompTierKey | string;
   status: TriggerStatus;
   requested_at: string;
+  result_summary?: string;
 }
 
 export interface PocketRadarState {

@@ -84,4 +84,21 @@ describe("Pocket Radar Auth (Fail-Closed Production Boundary)", () => {
       tone: "clear",
     });
   });
+
+  it("supports 4-tier comp_tier and duplicate_send_blocked on PasteCard", () => {
+    const card: import("../shared/types").PasteCard = {
+      id: "t4-card",
+      title: "Acme — Principal AI",
+      company: "Acme",
+      role: "Principal AI",
+      url: "https://example.com",
+      paste_pitch: "Hello",
+      status: "HOT",
+      comp_tier: "T4_150_PLUS",
+      comp_tier_label: "$150+/hr",
+      duplicate_send_blocked: true,
+    };
+    expect(card.comp_tier).toBe("T4_150_PLUS");
+    expect(card.duplicate_send_blocked).toBe(true);
+  });
 });

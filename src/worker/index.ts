@@ -13,6 +13,9 @@ export interface Env extends AuthEnv {
   ASSETS: Fetcher;
   POCKET_RADAR: DurableObjectNamespace<PocketRadarDO>;
   APP_NAME?: string;
+  AI?: {
+    run: (model: string, input: unknown) => Promise<{ response?: string }>;
+  };
 }
 
 function json(data: unknown, status = 200, extraHeaders?: HeadersInit): Response {
@@ -40,6 +43,7 @@ export default {
       return json({
         ok: true,
         app: env.APP_NAME ?? "Pocket Radar",
+        ai_enabled: Boolean(env.AI),
         timestamp: new Date().toISOString(),
       });
     }
@@ -84,6 +88,46 @@ export default {
           },
           401
         );
+      }
+
+      if (url.pathname === "/api/deal-reply/rewrite" && request.method === "POST") {
+        if (!env.AI) {
+          return json({ ok: false, error: "ai_unavailable" }, 503);
+        }
+        const body = (await request.json().catch(() => ({}))) as {
+          reply_text?: unknown;
+          company?: unknown;
+          role?: unknown;
+        };
+        const replyText = typeof body.reply_text === "string" ? body.reply_text.trim() : "";
+        if (!replyText) {
+          return json({ ok: false, error: "reply_text is required." }, 400);
+        }
+        const company = typeof body.company === "string" ? body.company.trim() : "";
+        const role = typeof body.role === "string" ? body.role.trim() : "";
+        try {
+          const aiRes = await env.AI.run("@cf/meta/llama-3.1-8b-instruct", {
+            messages: [
+              {
+                role: "system",
+                content:
+                  "Rewrite this executive contract reply for clarity and brevity (under 90 words). Preserve all facts, rates, and commitments. Output ONLY the rewritten reply text.",
+              },
+              {
+                role: "user",
+                content: `${company || role ? `Context: ${company} ${role}\n` : ""}Draft:\n${replyText}`,
+              },
+            ],
+            max_tokens: 220,
+          });
+          const rewritten = String(aiRes?.response ?? "").trim();
+          if (!rewritten) {
+            return json({ ok: false, error: "empty_ai_response" }, 502);
+          }
+          return json({ ok: true, rewritten });
+        } catch {
+          return json({ ok: false, error: "ai_rewrite_failed" }, 502);
+        }
       }
 
       const subPath = url.pathname.slice("/api".length);

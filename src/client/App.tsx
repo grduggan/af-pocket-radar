@@ -153,6 +153,54 @@ function formatSentTimeHHMM(iso?: string): string {
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
+type CompTierKey = "T4_150_PLUS" | "T3_115_149" | "T2_90_114" | "T1_75_89";
+
+const CO_TIER_META: Array<{
+  key: CompTierKey;
+  icon: string;
+  title: string;
+  range: string;
+  cls: string;
+}> = [
+  { key: "T4_150_PLUS", icon: "💎", title: "Principal & Sprints", range: "$150+/hr", cls: "is-t4" },
+  { key: "T3_115_149", icon: "🚀", title: "Senior & Core", range: "$115–$149/hr", cls: "is-t3" },
+  { key: "T2_90_114", icon: "⚡", title: "Steady Contract", range: "$90–$114/hr", cls: "is-t2" },
+  { key: "T1_75_89", icon: "⏱️", title: "Quick-Strike", range: "$75–$89/hr", cls: "is-t1" },
+];
+
+function resolveCardCompTier(card: PasteCard): CompTierKey {
+  const explicit = String(card.comp_tier || "").trim().toUpperCase();
+  if (
+    explicit === "T4_150_PLUS" ||
+    explicit === "T3_115_149" ||
+    explicit === "T2_90_114" ||
+    explicit === "T1_75_89"
+  ) {
+    return explicit;
+  }
+  const blob = `${card.deal_value || ""} ${card.role || ""} ${card.title || ""} ${card.company || ""}`;
+  const mHr = blob.match(/\$(\d{2,3})(?:\s*[-–to]+\s*\$?(\d{2,3}))?\s*\/?\s*(?:hr|hour)\b/i);
+  if (mHr) {
+    const val = Math.max(Number(mHr[1]), mHr[2] ? Number(mHr[2]) : Number(mHr[1]));
+    if (val >= 150) return "T4_150_PLUS";
+    if (val >= 115) return "T3_115_149";
+    if (val >= 90) return "T2_90_114";
+    return "T1_75_89";
+  }
+  const mFix = blob.match(/\$(\d[\d,]{3,})/);
+  if (mFix) {
+    const val = Number(mFix[1].replace(/,/g, ""));
+    if (val >= 4500) return "T4_150_PLUS";
+    if (val >= 1500) return "T3_115_149";
+    return "T2_90_114";
+  }
+  const low = blob.toLowerCase();
+  if (/principal|ai architect|fractional|head of ai|distinguished/.test(low)) return "T4_150_PLUS";
+  if (/senior|staff|lead|architect/.test(low)) return "T3_115_149";
+  if (/quick-strike|part-time|short-term|75-89|75\/hr|80\/hr|85\/hr/.test(low)) return "T1_75_89";
+  return "T2_90_114";
+}
+
 export function App() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [passcode, setPasscode] = useState("");
@@ -171,9 +219,6 @@ export function App() {
   const [selectedFunnelPill, setSelectedFunnelPill] = useState<FunnelPillId | null>(null);
   const [coDrawerOpen, setCoDrawerOpen] = useState(false);
   const [expandedDealCardId, setExpandedDealCardId] = useState<string | null | undefined>(undefined);
-  const [contractTrackOpen, setContractTrackOpen] = useState(true);
-  const [w2TrackOpen, setW2TrackOpen] = useState(false);
-  const [backfillOpen, setBackfillOpen] = useState(false);
   const [waitingDoneOpen, setWaitingDoneOpen] = useState(false);
   const [expandedDoneCardId, setExpandedDoneCardId] = useState<string | null>(null);
   const [expandedReplyIds, setExpandedReplyIds] = useState<Record<string, boolean>>({});
@@ -201,6 +246,10 @@ export function App() {
 
   const [studioSubApp, setStudioSubApp] = useState<"grid" | "field-ops">("grid");
   const [autoSalesVehicleSlug, setAutoSalesVehicleSlug] = useState<string | null>(null);
+  const [coTierSlug, setCoTierSlug] = useState<CompTierKey | null>(null);
+  const [coSubFilter, setCoSubFilter] = useState<"ALL" | "EMAIL" | "PORTAL" | "NEXT">("ALL");
+  const [aiAvailable, setAiAvailable] = useState<boolean>(true);
+  const [rewritingCardIds, setRewritingCardIds] = useState<Record<string, boolean>>({});
   const [autoSalesSpecsOpen, setAutoSalesSpecsOpen] = useState<boolean>(true);
   const [openAutoSnippetIds, setOpenAutoSnippetIds] = useState<Record<string, boolean>>({});
   const [fieldOpsFilter, setFieldOpsFilter] = useState<"all" | CanonicalFieldOpsStatus>("all");
@@ -278,6 +327,15 @@ export function App() {
     const res = await fetch("/api/auth/status", { credentials: "same-origin" });
     const data = (await res.json()) as AuthStatus;
     setAuth(data);
+    try {
+      const hRes = await fetch("/api/health", { credentials: "same-origin" });
+      if (hRes.ok) {
+        const hData = (await hRes.json()) as { ai_enabled?: boolean };
+        if (hData.ai_enabled === false) setAiAvailable(false);
+      }
+    } catch {
+      // ignore health probe errors
+    }
     if (data.authenticated) {
       await loadState();
     }
@@ -503,13 +561,42 @@ export function App() {
     if (priorActionId) {
       setDismissedErrorActionIds((prev) => ({ ...prev, [priorActionId]: true }));
     }
+    const nowIso = new Date().toISOString();
+    // Optimistically flip card to WAIT + is_done and append Outbound history (<150ms UI)
     setState((prev) => {
-      if (!prev?.deal_reply_events?.[card.id] || prev.deal_reply_events[card.id]?.status !== "failed") {
-        return prev;
+      if (!prev) return prev;
+      const nextEvents = { ...(prev.deal_reply_events ?? {}) };
+      if (nextEvents[card.id]?.status === "failed") {
+        delete nextEvents[card.id];
       }
-      const nextEvents = { ...prev.deal_reply_events };
-      delete nextEvents[card.id];
-      return { ...prev, deal_reply_events: nextEvents };
+      const nextFactories = prev.snapshot.factories.map((fac) => {
+        if (fac.slug !== "contract-ops" || !Array.isArray(fac.paste_cards)) return fac;
+        return {
+          ...fac,
+          paste_cards: fac.paste_cards.map((c) => {
+            if (c.id !== card.id) return c;
+            const hist = Array.isArray(c.history) ? [...c.history] : [];
+            hist.push({
+              timestamp: nowIso,
+              direction: "Outbound",
+              channel: "Email",
+              summary: editedBody.slice(0, 140),
+            });
+            return {
+              ...c,
+              turn_state: "WAIT",
+              is_done: true,
+              sent_at: nowIso,
+              history: hist,
+            };
+          }),
+        };
+      });
+      return {
+        ...prev,
+        deal_reply_events: nextEvents,
+        snapshot: { ...prev.snapshot, factories: nextFactories },
+      };
     });
     const actionId = `send-${card.id}-${Date.now()}`;
     setExpandedReplyIds((prev) => ({ ...prev, [card.id]: false }));
@@ -537,6 +624,10 @@ export function App() {
         if (data.state) setState(data.state);
         setSendingCardIds((prev) => ({ ...prev, [card.id]: false }));
         setStatusBanner("Email queued for send");
+      } else if (res.status === 409 && data.error === "already_sent") {
+        if (data.state) setState(data.state);
+        setSendingCardIds((prev) => ({ ...prev, [card.id]: false }));
+        setStatusBanner("Already sent");
       } else {
         setSendingCardIds((prev) => ({ ...prev, [card.id]: false }));
         setStatusBanner(data.error || "Send failed");
@@ -546,6 +637,40 @@ export function App() {
       setStatusBanner("Network error queuing email");
     }
     window.setTimeout(() => setStatusBanner(""), 2600);
+  };
+
+  const handleTightenReply = async (card: PasteCard) => {
+    const currentBody = (editedReplies[card.id] ?? card.staged_reply ?? card.guided_reply ?? card.paste_pitch ?? "").trim();
+    if (!currentBody) return;
+    setRewritingCardIds((prev) => ({ ...prev, [card.id]: true }));
+    try {
+      const res = await fetch("/api/deal-reply/rewrite", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({
+          reply_text: currentBody,
+          company: card.company,
+          role: card.role,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; rewritten?: string; error?: string };
+      if (res.status === 503) {
+        setAiAvailable(false);
+        setStatusBanner("AI rewrite unavailable");
+      } else if (res.ok && data.ok && data.rewritten) {
+        setEditedReplies((prev) => ({ ...prev, [card.id]: data.rewritten! }));
+        setExpandedReplyIds((prev) => ({ ...prev, [card.id]: true }));
+        setStatusBanner("Reply tightened");
+      } else {
+        setStatusBanner(data.error || "Tighten failed");
+      }
+    } catch {
+      setStatusBanner("Network error tightening reply");
+    } finally {
+      setRewritingCardIds((prev) => ({ ...prev, [card.id]: false }));
+      window.setTimeout(() => setStatusBanner(""), 2200);
+    }
   };
 
   const handleCopyText = async (text: string, target: string, cardId?: string) => {
@@ -1218,7 +1343,9 @@ export function App() {
                       } as React.CSSProperties
                     }
                   >
-                    {selectedFactory.slug === "studio" || selectedFactory.slug === "auto-sales" ? (
+                    {selectedFactory.slug === "studio" ||
+                    selectedFactory.slug === "auto-sales" ||
+                    (selectedFactory.slug === "contract-ops" && Boolean(coTierSlug)) ? (
                       <div className="studio-compact-topbar" data-testid={selectedFactory.slug === "studio" ? "studio-topbar" : "auto-sales-topbar"}>
                         {selectedFactory.slug === "studio" && studioSubApp === "field-ops" ? (
                           <>
@@ -1252,13 +1379,37 @@ export function App() {
                               </span>
                             </h2>
                           </>
+                        ) : selectedFactory.slug === "contract-ops" && coTierSlug ? (
+                          <>
+                            <button
+                              type="button"
+                              className="compact-back-btn"
+                              aria-label="Back to Contract Ops"
+                              data-testid="co-tier-back-btn"
+                              onClick={() => setCoTierSlug(null)}
+                            >
+                              «
+                            </button>
+                            <h2 className="studio-topbar-title">
+                              <span aria-hidden="true">
+                                {CO_TIER_META.find((t) => t.key === coTierSlug)?.icon || "💎"}
+                              </span>
+                              <span>
+                                {CO_TIER_META.find((t) => t.key === coTierSlug)?.range} ·{" "}
+                                {CO_TIER_META.find((t) => t.key === coTierSlug)?.title}
+                              </span>
+                            </h2>
+                          </>
                         ) : (
                           <>
                             <button
                               type="button"
                               className="compact-back-btn"
                               aria-label="Back to Home"
-                              onClick={() => setFocusedSlug(null)}
+                              onClick={() => {
+                                setCoTierSlug(null);
+                                setFocusedSlug(null);
+                              }}
                             >
                               «
                             </button>
@@ -1603,7 +1754,7 @@ export function App() {
                       const dealReplies = rawDeals.filter((c) => !tombstonedIds[c.id] && !sentDoneIds.has(c.id));
                       const portalAssists = rawPortals.filter((c) => !tombstonedIds[c.id] && !sentDoneIds.has(c.id));
                       const deckCards = sortPocketRadarDeck([...dealReplies, ...portalAssists]).slice(0, 50);
-                      const { emailLeads, contractLeads, w2Leads, backfillLeads } =
+                      const { emailLeads, contractLeads, w2Leads } =
                         partitionStructuredDeck(deckCards);
                       const emailDeckCount = emailLeads.length;
                       const portalDeckCount = contractLeads.length + w2Leads.length;
@@ -1772,6 +1923,22 @@ export function App() {
                                   const isInfoSetup = workflowType === "INFO_SETUP";
                                   const isEmailWorkflow =
                                     workflowType === "EMAIL_REPLY" || workflowType === "EMAIL_OUTREACH";
+                                  const outboxEv = state?.deal_reply_events?.[card.id];
+                                  const hasDuplicateSendBlocked = Boolean(
+                                    card.duplicate_send_blocked || outboxEv?.error === "duplicate_send_blocked"
+                                  );
+                                  const canShowSendEmailButton = Boolean(
+                                    isEmailWorkflow &&
+                                      String(workflowType) !== "PORTAL_PLATFORM" &&
+                                      replyText.trim().length > 0 &&
+                                      !card.sent_at &&
+                                      !card.is_done &&
+                                      turnState === "NEXT" &&
+                                      outboxEv?.status !== "sent" &&
+                                      outboxEv?.status !== "queued" &&
+                                      !hasDuplicateSendBlocked
+                                  );
+                                  const isRewriting = Boolean(rewritingCardIds[card.id]);
                                   const badgeTone = isInfoSetup ? "info" : tone;
                                   const portalHref = card.portal_url || card.url || "";
                                   const hasPortalUrl = /^https?:\/\//i.test(portalHref);
@@ -1781,7 +1948,6 @@ export function App() {
                                     entityName.toLowerCase().includes("flywheel");
                                   const portalCtaLabel =
                                     card.cta_label || (isAssessmentCard ? "Open Assessment" : "Open Portal & Copy");
-                                  const outboxEv = state?.deal_reply_events?.[card.id];
                                   const createdMs = outboxEv?.created_at ? Date.parse(outboxEv.created_at) : NaN;
                                   const isTimedOut = Boolean(
                                     outboxEv?.status === "queued" &&
@@ -1812,6 +1978,20 @@ export function App() {
                                         dealValue ? ` · ${dealValue}` : ""
                                       }`;
 
+                                  const dedupeHistoryEntries = (items: CardHistoryEntry[]): CardHistoryEntry[] => {
+                                    const seen = new Set<string>();
+                                    const out: CardHistoryEntry[] = [];
+                                    for (const item of items) {
+                                      const ts = String(item.timestamp || "").trim();
+                                      const body = String(item.detail || item.summary || item.subject || "").replace(/\s+/g, " ").trim();
+                                      const key = `${ts}::${body}`;
+                                      if (ts && body && seen.has(key)) continue;
+                                      if (ts && body) seen.add(key);
+                                      out.push(item);
+                                    }
+                                    return out;
+                                  };
+
                                   const renderCardHistoryAccordion = (targetCard: PasteCard, cpName: string) => {
                                     const rawEntries: CardHistoryEntry[] = Array.isArray(targetCard.history) && targetCard.history.length > 0
                                       ? targetCard.history
@@ -1826,7 +2006,7 @@ export function App() {
                                           summary: t[3] || "",
                                         }))
                                       : [];
-                                    const entries = rawEntries;
+                                    const entries = dedupeHistoryEntries(rawEntries);
                                     const historyExpanded = Boolean(expandedHistoryIds[targetCard.id]);
                                     return (
                                       <div className="co-history-wrap">
@@ -2023,7 +2203,7 @@ export function App() {
                                               {cleanDisplayText(card.story_summary)}
                                             </div>
                                           )}
-                                          {card.pilot_note && (
+                                          {card.pilot_note && cleanDisplayText(card.pilot_note).trim() && (
                                             <div className="co-pilot-note" data-testid="deal-pilot-note">
                                               <span className="co-pilot-note-label">Pilot Note:</span>
                                               {cleanDisplayText(card.pilot_note)}
@@ -2069,14 +2249,29 @@ export function App() {
                                               )}
                                               <div className="co-actions-row">
                                                 {isEmailWorkflow ? (
-                                                  <button
-                                                    type="button"
-                                                    className="pill-btn pill-primary co-btn-grow"
-                                                    data-testid={`send-now-${card.id}`}
-                                                    onClick={() => void handleSendDealReply(card)}
-                                                  >
-                                                    Send Now
-                                                  </button>
+                                                  <>
+                                                    {canShowSendEmailButton && (
+                                                      <button
+                                                        type="button"
+                                                        className="pill-btn pill-primary co-btn-grow"
+                                                        data-testid={`send-now-${card.id}`}
+                                                        onClick={() => void handleSendDealReply(card)}
+                                                      >
+                                                        Send Now
+                                                      </button>
+                                                    )}
+                                                    {aiAvailable && replyText.trim().length > 0 && (
+                                                      <button
+                                                        type="button"
+                                                        className="co-tighten-btn"
+                                                        data-testid={`tighten-reply-${card.id}`}
+                                                        disabled={isRewriting}
+                                                        onClick={() => void handleTightenReply(card)}
+                                                      >
+                                                        {isRewriting ? "Tightening…" : "Tighten"}
+                                                      </button>
+                                                    )}
+                                                  </>
                                                 ) : (
                                                   <button
                                                     type="button"
@@ -2146,27 +2341,40 @@ export function App() {
                                                         <span className="co-spinner" aria-hidden="true" />
                                                         Sending via Bridge...
                                                       </span>
-                                                    ) : (
-                                                      <button
-                                                        type="button"
-                                                        className="pill-btn pill-primary co-btn-grow"
-                                                        data-testid={`send-email-${card.id}`}
-                                                        onClick={() => {
-                                                          if (outboxEv?.status === "failed" && outboxEv.action_id) {
-                                                            setDismissedErrorActionIds((prev) => ({
+                                                    ) : canShowSendEmailButton ? (
+                                                      <>
+                                                        <button
+                                                          type="button"
+                                                          className="pill-btn pill-primary co-btn-grow"
+                                                          data-testid={`send-email-${card.id}`}
+                                                          onClick={() => {
+                                                            if (outboxEv?.status === "failed" && outboxEv.action_id) {
+                                                              setDismissedErrorActionIds((prev) => ({
+                                                                ...prev,
+                                                                [outboxEv.action_id]: true,
+                                                              }));
+                                                            }
+                                                            setExpandedReplyIds((prev) => ({
                                                               ...prev,
-                                                              [outboxEv.action_id]: true,
+                                                              [card.id]: true,
                                                             }));
-                                                          }
-                                                          setExpandedReplyIds((prev) => ({
-                                                            ...prev,
-                                                            [card.id]: true,
-                                                          }));
-                                                        }}
-                                                      >
-                                                        Send Email
-                                                      </button>
-                                                    )}
+                                                          }}
+                                                        >
+                                                          Send Email
+                                                        </button>
+                                                        {aiAvailable && replyText.trim().length > 0 && (
+                                                          <button
+                                                            type="button"
+                                                            className="co-tighten-btn"
+                                                            data-testid={`tighten-reply-${card.id}`}
+                                                            disabled={isRewriting}
+                                                            onClick={() => void handleTightenReply(card)}
+                                                          >
+                                                            {isRewriting ? "Tightening…" : "Tighten"}
+                                                          </button>
+                                                        )}
+                                                      </>
+                                                    ) : null}
                                                   </>
                                                 ) : (
                                                   <>
@@ -2199,72 +2407,125 @@ export function App() {
                                   );
                                 };
 
-                                return (
-                                  <>
-                                    <div className="co-zone-label" data-testid="zone-label-email">
-                                      EMAIL LEADS ({emailLeads.length})
-                                    </div>
-                                    {emailLeads.length === 0 ? (
-                                      <div className="co-caught-up-banner" data-testid="email-caught-up">
-                                        All Caught Up · 0 Replies Owed
-                                      </div>
-                                    ) : (
-                                      emailLeads.map(renderActiveDeckCard)
-                                    )}
-
-                                    <hr className="co-powder-blue-divider" data-testid="powder-blue-divider" />
-
-                                    <div className="co-zone-label" data-testid="zone-label-portal">
-                                      PORTAL LEADS ({portalDeckCount})
-                                    </div>
-
-                                    <button
-                                      type="button"
-                                      className="co-track-accordion-btn"
-                                      aria-expanded={contractTrackOpen}
-                                      data-testid="accordion-contract-sprints"
-                                      onClick={() => setContractTrackOpen((prev) => !prev)}
-                                    >
-                                      <span>Contract &amp; Sprints ({contractLeads.length})</span>
-                                      <span aria-hidden="true">{contractTrackOpen ? "▾" : "▸"}</span>
-                                    </button>
-                                    {contractTrackOpen && contractLeads.map(renderActiveDeckCard)}
-
-                                    <button
-                                      type="button"
-                                      className="co-track-accordion-btn"
-                                      aria-expanded={w2TrackOpen}
-                                      data-testid="accordion-w2-roles"
-                                      onClick={() => setW2TrackOpen((prev) => !prev)}
-                                    >
-                                      <span>W-2 Roles ({w2Leads.length})</span>
-                                      <span aria-hidden="true">{w2TrackOpen ? "▾" : "▸"}</span>
-                                    </button>
-                                    {w2TrackOpen &&
-                                      (w2Leads.length === 0 ? (
-                                        <div className="muted" style={{ fontSize: 12, padding: "4px 2px 8px" }}>
-                                          No qualified 75+ W-2 roles in current wave.
-                                        </div>
-                                      ) : (
-                                        w2Leads.map(renderActiveDeckCard)
-                                      ))}
-
-                                    {backfillLeads.length > 0 && (
-                                      <>
+                                return !coTierSlug ? (
+                                  <div className="co-tier-list" data-testid="co-tier-hub">
+                                    {CO_TIER_META.map((tier) => {
+                                      const tierActive = deckCards.filter((c) => resolveCardCompTier(c) === tier.key);
+                                      const tierNextCount = tierActive.filter((c) => resolveCardTurnState(c) === "NEXT").length;
+                                      const tierEmailCount = tierActive.filter((c) => {
+                                        const wf = resolveCardWorkflowType(c);
+                                        return wf === "EMAIL_REPLY" || wf === "EMAIL_OUTREACH";
+                                      }).length;
+                                      const tierPortalCount = tierActive.length - tierEmailCount;
+                                      return (
                                         <button
+                                          key={tier.key}
                                           type="button"
-                                          className="co-track-accordion-btn is-muted"
-                                          aria-expanded={backfillOpen}
-                                          data-testid="accordion-backfill-65-74"
-                                          onClick={() => setBackfillOpen((prev) => !prev)}
+                                          className={`co-tier-card ${tier.cls}`}
+                                          data-testid={`co-tier-tile-${tier.key}`}
+                                          onClick={() => {
+                                            setCoSubFilter("ALL");
+                                            setCoTierSlug(tier.key);
+                                          }}
                                         >
-                                          <span>Below-Floor 65–74 ({backfillLeads.length})</span>
-                                          <span aria-hidden="true">{backfillOpen ? "▾" : "▸"}</span>
+                                          <div className="co-tier-icon" aria-hidden="true">
+                                            {tier.icon}
+                                          </div>
+                                          <div className="co-tier-body">
+                                            <div className="co-tier-title">
+                                              {tier.range} · {tier.title}
+                                            </div>
+                                            <div className="co-tier-meta">
+                                              <span className="co-tier-pill is-next">{tierNextCount} NEXT</span>
+                                              <span className="co-tier-pill">{tierActive.length} Active</span>
+                                              <span>
+                                                {tierEmailCount} ✉️ · {tierPortalCount} 🖥️
+                                              </span>
+                                            </div>
+                                          </div>
+                                          <span className="auto-hero-chevron" aria-hidden="true">
+                                            ›
+                                          </span>
                                         </button>
-                                        {backfillOpen && backfillLeads.map(renderActiveDeckCard)}
+                                      );
+                                    })}
+                                    <div className="studio-bridge-row">
+                                      <span
+                                        className={`freshness-pill ${freshness.stale ? "is-stale" : ""}`}
+                                        data-testid="co-mac-bridge"
+                                      >
+                                        Mac bridge: {freshness.label}
+                                      </span>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  (() => {
+                                    const tierDeckCards = deckCards.filter((c) => resolveCardCompTier(c) === coTierSlug);
+                                    const filterMatches = (c: PasteCard): boolean => {
+                                      const wf = resolveCardWorkflowType(c);
+                                      const isEm = wf === "EMAIL_REPLY" || wf === "EMAIL_OUTREACH";
+                                      if (coSubFilter === "EMAIL") return isEm;
+                                      if (coSubFilter === "PORTAL") return !isEm;
+                                      if (coSubFilter === "NEXT") return resolveCardTurnState(c) === "NEXT";
+                                      return true;
+                                    };
+                                    const tierEmailLeads = tierDeckCards.filter((c) => {
+                                      const wf = resolveCardWorkflowType(c);
+                                      return (wf === "EMAIL_REPLY" || wf === "EMAIL_OUTREACH") && filterMatches(c);
+                                    });
+                                    const tierPortalLeads = tierDeckCards.filter((c) => {
+                                      const wf = resolveCardWorkflowType(c);
+                                      return wf !== "EMAIL_REPLY" && wf !== "EMAIL_OUTREACH" && filterMatches(c);
+                                    });
+                                    return (
+                                      <>
+                                        <div className="co-subfilter-row" data-testid="co-tier-subfilters">
+                                          {(
+                                            [
+                                              { id: "ALL" as const, label: "All" },
+                                              { id: "EMAIL" as const, label: "Email" },
+                                              { id: "PORTAL" as const, label: "Portal" },
+                                              { id: "NEXT" as const, label: "NEXT" },
+                                            ]
+                                          ).map((f) => (
+                                            <button
+                                              key={f.id}
+                                              type="button"
+                                              className={`co-subfilter-pill${coSubFilter === f.id ? " is-active" : ""}`}
+                                              data-testid={`co-subfilter-${f.id.toLowerCase()}`}
+                                              onClick={() => setCoSubFilter(f.id)}
+                                            >
+                                              {f.label}
+                                            </button>
+                                          ))}
+                                        </div>
+
+                                        <div className="co-zone-label" data-testid="zone-label-email">
+                                          EMAIL LEADS ({tierEmailLeads.length})
+                                        </div>
+                                        {tierEmailLeads.length === 0 ? (
+                                          <div className="co-caught-up-banner" data-testid="email-caught-up">
+                                            All Caught Up · 0 Replies Owed
+                                          </div>
+                                        ) : (
+                                          tierEmailLeads.map(renderActiveDeckCard)
+                                        )}
+
+                                        <hr className="co-powder-blue-divider" data-testid="powder-blue-divider" />
+
+                                        <div className="co-zone-label" data-testid="zone-label-portal">
+                                          PORTAL LEADS ({tierPortalLeads.length})
+                                        </div>
+                                        {tierPortalLeads.length === 0 ? (
+                                          <div className="muted" style={{ fontSize: 12, padding: "4px 2px 8px" }}>
+                                            No portal leads in this tier filter.
+                                          </div>
+                                        ) : (
+                                          tierPortalLeads.map(renderActiveDeckCard)
+                                        )}
                                       </>
-                                    )}
-                                  </>
+                                    );
+                                  })()
                                 );
                               })()
                             )}
@@ -2295,7 +2556,29 @@ export function App() {
                                   const wf = resolveCardWorkflowType(card);
                                   const isEmailWf = wf === "EMAIL_REPLY" || wf === "EMAIL_OUTREACH";
                                   const isDoneExpanded = expandedDoneCardId === card.id;
-                                  const doneHistoryList = Array.isArray(card.history) ? card.history : [];
+                                  const rawDoneHistoryList: CardHistoryEntry[] =
+                                    Array.isArray(card.history) && card.history.length > 0
+                                      ? card.history
+                                      : Array.isArray(card.thread_history)
+                                      ? card.thread_history.map((t) => ({
+                                          timestamp: t[0] || "",
+                                          direction: t[1] || "INBOUND",
+                                          channel: card.channel === "portal" ? "Portal" : "Email",
+                                          counterparty: t[2] || entityName,
+                                          subject: t[3] || "",
+                                          detail: t[3] || "",
+                                          summary: t[3] || "",
+                                        }))
+                                      : [];
+                                  const doneSeen = new Set<string>();
+                                  const doneHistoryList = rawDoneHistoryList.filter((item) => {
+                                    const ts = String(item.timestamp || "").trim();
+                                    const body = String(item.detail || item.summary || item.subject || "").replace(/\s+/g, " ").trim();
+                                    const key = `${ts}::${body}`;
+                                    if (ts && body && doneSeen.has(key)) return false;
+                                    if (ts && body) doneSeen.add(key);
+                                    return true;
+                                  });
                                   const isDoneHistoryOpen = Boolean(expandedHistoryIds[card.id]);
                                   return (
                                     <div
@@ -2382,7 +2665,7 @@ export function App() {
                                               {cleanDisplayText(card.story_summary)}
                                             </div>
                                           )}
-                                          {card.pilot_note && (
+                                          {card.pilot_note && cleanDisplayText(card.pilot_note).trim() && (
                                             <div className="co-pilot-note" data-testid="done-pilot-note">
                                               <span className="co-pilot-note-label">Pilot Note:</span>
                                               {cleanDisplayText(card.pilot_note)}

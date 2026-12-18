@@ -1,4 +1,11 @@
-import type { RemoteTrigger, TriggerCommand, TriggerStatus } from "./types";
+import type { CompTierKey, RemoteTrigger, TriggerCommand, TriggerStatus } from "./types";
+
+export const VALID_COMP_TIERS: readonly CompTierKey[] = [
+  "T4_150_PLUS",
+  "T3_115_149",
+  "T2_90_114",
+  "T1_75_89",
+];
 
 export const VALID_TRIGGER_COMMANDS: readonly TriggerCommand[] = [
   "run_rounds",
@@ -30,7 +37,7 @@ export const QUICK_RECON_ACTIONS: readonly QuickReconAction[] = [
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 
 export type TriggerValidationResult =
-  | { ok: true; command: TriggerCommand; factory?: string }
+  | { ok: true; command: TriggerCommand; factory?: string; comp_tier?: CompTierKey }
   | { ok: false; statusCode: number; error: string };
 
 /**
@@ -39,6 +46,7 @@ export type TriggerValidationResult =
 export function validateTriggerInput(input: {
   command?: unknown;
   factory?: unknown;
+  comp_tier?: unknown;
 }): TriggerValidationResult {
   const rawCommand = String(input.command ?? "").trim() as TriggerCommand;
   if (!VALID_TRIGGER_COMMANDS.includes(rawCommand)) {
@@ -52,6 +60,17 @@ export function validateTriggerInput(input: {
   const rawFactory =
     typeof input.factory === "string" ? input.factory.trim() : "";
 
+  const rawTier =
+    typeof input.comp_tier === "string" ? input.comp_tier.trim().toUpperCase() : "";
+  if (rawTier && !VALID_COMP_TIERS.includes(rawTier as CompTierKey)) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: `Invalid comp_tier: '${rawTier}'.`,
+    };
+  }
+  const compTier = rawTier ? (rawTier as CompTierKey) : undefined;
+
   if (rawCommand === "run_factory_round" || rawCommand === "audit_factory") {
     if (!rawFactory || !SLUG_RE.test(rawFactory)) {
       return {
@@ -60,7 +79,7 @@ export function validateTriggerInput(input: {
         error: `${rawCommand} requires a valid factory slug.`,
       };
     }
-    return { ok: true, command: rawCommand, factory: rawFactory };
+    return { ok: true, command: rawCommand, factory: rawFactory, ...(compTier ? { comp_tier: compTier } : {}) };
   }
 
   if (rawFactory && !SLUG_RE.test(rawFactory)) {
@@ -75,6 +94,7 @@ export function validateTriggerInput(input: {
     ok: true,
     command: rawCommand,
     ...(rawFactory ? { factory: rawFactory } : {}),
+    ...(compTier ? { comp_tier: compTier } : {}),
   };
 }
 
@@ -85,12 +105,14 @@ export function isTriggerActive(trigger: Pick<RemoteTrigger, "status">): boolean
 export function findActiveTrigger(
   triggers: readonly RemoteTrigger[],
   command: TriggerCommand,
-  factory?: string
+  factory?: string,
+  compTier?: CompTierKey | string
 ): RemoteTrigger | undefined {
   return triggers.find((t) => {
     if (!isTriggerActive(t)) return false;
     if (t.command !== command) return false;
-    if (factory !== undefined) return t.factory === factory;
+    if (factory !== undefined && t.factory !== factory) return false;
+    if (compTier !== undefined && String(t.comp_tier || "") !== String(compTier)) return false;
     return true;
   });
 }

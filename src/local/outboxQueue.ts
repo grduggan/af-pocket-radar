@@ -4,8 +4,10 @@ import path from "node:path";
 import { statusForChoice } from "../shared/outbox";
 import type { OutboxQueueItem } from "../shared/types";
 
-export const DEFAULT_FACTORIES_ROOT = "/Volumes/MISSION_DATA/FACTORY/FACTORIES";
-export const DEFAULT_SEND_GATE_PATH = "/Volumes/MISSION_DATA/FACTORY/core/bin/send_gate.py";
+export const DEFAULT_FACTORIES_ROOT =
+  process.env.FACTORIES_ROOT?.trim() || path.resolve(process.cwd(), "FACTORIES");
+export const DEFAULT_SEND_GATE_PATH =
+  process.env.SEND_GATE_PATH?.trim() || path.resolve(process.cwd(), "core/bin/send_gate.py");
 
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]*$/;
 const ID_RE = /^[A-Za-z0-9_:-]+$/;

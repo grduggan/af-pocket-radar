@@ -359,10 +359,36 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
           paste_cards: fac.paste_cards.map((card) => {
             const termStatus = terminalQueueStatusMap.get(card.id);
             const replyEv = deal_reply_events[card.id];
+            const isQueuedOrSent = replyEv?.status === "queued" || replyEv?.status === "sent";
+            const evTs = replyEv?.sent_at || replyEv?.created_at || card.sent_at || "";
+            let nextHistory = Array.isArray(card.history) ? [...card.history] : [];
+            if (isQueuedOrSent && replyEv) {
+              const summaryText = (replyEv.edited_body || "Sent reply from Pocket Radar.").slice(0, 140);
+              const alreadyInHist = nextHistory.some(
+                (h) =>
+                  String(h.direction || "").toLowerCase() === "outbound" &&
+                  ((evTs && h.timestamp === evTs) || h.summary === summaryText)
+              );
+              if (!alreadyInHist) {
+                nextHistory.push({
+                  timestamp: evTs || new Date().toISOString(),
+                  direction: "Outbound",
+                  channel: "Email",
+                  summary: summaryText,
+                });
+              }
+            }
             return {
               ...card,
               ...(termStatus ? { status: termStatus } : {}),
-              ...(replyEv?.status === "sent" && replyEv.sent_at ? { sent_at: replyEv.sent_at } : {}),
+              ...(isQueuedOrSent
+                ? {
+                    turn_state: "WAIT",
+                    is_done: true,
+                    ...(evTs ? { sent_at: evTs } : {}),
+                    history: nextHistory,
+                  }
+                : {}),
             };
           }),
         };
@@ -564,12 +590,32 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
     }
   }
 
+  private touchActiveUntil(windowMs = 300_000): number {
+    const activeUntil = Date.now() + windowMs;
+    this.sql.exec(
+      `INSERT OR REPLACE INTO kv_store (key, value, updated_at) VALUES ('active_until', ?, ?)`,
+      String(activeUntil),
+      new Date().toISOString()
+    );
+    return activeUntil;
+  }
+
+  private loadActiveUntil(): number | null {
+    const row = this.sql
+      .exec<{ value: string }>("SELECT value FROM kv_store WHERE key = 'active_until'")
+      .toArray()[0];
+    if (!row?.value) return null;
+    const parsed = Number(row.value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
     const method = request.method.toUpperCase();
 
     if (method === "GET" && path === "/state") {
+      this.touchActiveUntil();
       return jsonResponse(this.loadState());
     }
 
@@ -968,6 +1014,10 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       if (!action_id || !card_id || !imap_ref || !edited_body) {
         return jsonResponse({ ok: false, error: "action_id, card_id, imap_ref, and edited_body are required." }, 400);
       }
+      this.touchActiveUntil();
+      const snap = this.loadSnapshot();
+      const coFac = snap.factories.find((f) => f.slug === "contract-ops");
+      const snapCard = coFac?.paste_cards?.find((c) => c.id === card_id);
       const existing = this.sql
         .exec<{
           action_id: string;
@@ -984,23 +1034,15 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
           card_id
         )
         .toArray()[0];
-      if (existing) {
-        return jsonResponse({
-          ok: true,
-          duplicate: true,
-          event: {
-            action_id: existing.action_id,
-            type: "SEND_DEAL_REPLY",
-            card_id: existing.card_id,
-            imap_ref: existing.imap_ref,
-            edited_body: existing.edited_body,
-            status: existing.status,
-            created_at: existing.created_at,
-            ...(existing.sent_at ? { sent_at: existing.sent_at } : {}),
-            ...(existing.error ? { error: existing.error } : {}),
+      if (existing || snapCard?.sent_at) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "already_sent",
+            state: this.loadState(),
           },
-          state: this.loadState(),
-        });
+          409
+        );
       }
       const now = new Date().toISOString();
       this.sql.exec(
@@ -1017,6 +1059,24 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         attach_resume === null ? null : attach_resume ? 1 : 0,
         now
       );
+      if (snapCard) {
+        snapCard.turn_state = "WAIT";
+        snapCard.is_done = true;
+        snapCard.sent_at = now;
+        const hist = Array.isArray(snapCard.history) ? snapCard.history : [];
+        hist.push({
+          timestamp: now,
+          direction: "Outbound",
+          channel: "Email",
+          summary: edited_body.slice(0, 140),
+        });
+        snapCard.history = hist;
+        this.sql.exec(
+          `INSERT OR REPLACE INTO kv_store (key, value, updated_at) VALUES ('snapshot', ?, ?)`,
+          JSON.stringify(snap),
+          now
+        );
+      }
       const event: DealReplyOutboxEvent = {
         action_id,
         type: "SEND_DEAL_REPLY",
@@ -1058,14 +1118,23 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
         const coFac = snap.factories.find((f) => f.slug === "contract-ops");
         const card = coFac?.paste_cards?.find((c) => c.id === card_id);
         if (card) {
+          card.turn_state = "WAIT";
+          card.is_done = true;
           card.sent_at = sent_at;
           const hist = Array.isArray(card.history) ? card.history : [];
-          hist.push({
-            timestamp: sent_at,
-            direction: "Outbound",
-            channel: "Email",
-            summary: "Sent reply from Pocket Radar.",
-          });
+          const hasRecentOutbound = hist.some(
+            (h) =>
+              String(h.direction || "").toLowerCase() === "outbound" &&
+              (h.timestamp === sent_at || h.summary === "Sent reply from Pocket Radar.")
+          );
+          if (!hasRecentOutbound) {
+            hist.push({
+              timestamp: sent_at,
+              direction: "Outbound",
+              channel: "Email",
+              summary: "Sent reply from Pocket Radar.",
+            });
+          }
           card.history = hist;
           this.sql.exec(
             `INSERT OR REPLACE INTO kv_store (key, value, updated_at) VALUES ('snapshot', ?, ?)`,
@@ -1300,6 +1369,7 @@ export class PocketRadarDO extends DurableObject<Record<string, unknown>> {
       return jsonResponse({
         ok: true,
         fetched_at: new Date().toISOString(),
+        active_until: this.loadActiveUntil(),
         pending_decisions: pendingDecisions,
         pending_messages: pendingMessages,
         pending_queue_actions: pendingQueueActions,
